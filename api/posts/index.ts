@@ -4,6 +4,7 @@ import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
 import { withErrorHandler, allowMethods, requireUserId, isAuthorizedJob, isInternalRequest } from '../_utils.js';
 import { buildMessage } from '../_buildMessage.js';
 import { keyboardForPublishedId } from '../autopost/publish.js';
+import { resolveAmazonCreds } from '../../lib/amazonCreds.js';
 
 // ── Ensure published_posts table exists (idempotent) ─────────────────────────
 async function ensurePublishedTable() {
@@ -177,22 +178,21 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       byUser.get(uid)!.push(post);
     }
 
-    for (const [, userPosts] of byUser) {
+    for (const [uid, userPosts] of byUser) {
       const rawData = userPosts[0].settings_data ?? {};
       const cfg = (typeof rawData === 'string' ? JSON.parse(rawData) : rawData) as Record<string, any>;
-      const userHasCreds = !!(cfg.amazon?.credentialId && cfg.amazon?.credentialSecret);
-      const credId     = cfg.amazon?.credentialId     || process.env.AMAZON_CREDENTIAL_ID     || '';
-      const credSecret = cfg.amazon?.credentialSecret || process.env.AMAZON_CREDENTIAL_SECRET || '';
-      const tag        = cfg.amazon?.affiliateTag     || ''; // sempre dell'utente, nessun fallback
-      const version    = userHasCreds
-        ? (cfg.amazon?.version    || process.env.AMAZON_VERSION    || '2.2')
-        : (process.env.AMAZON_VERSION                              || '2.2');
-      const mktCode    = userHasCreds
-        ? ((cfg.amazon?.marketplace || process.env.AMAZON_MARKETPLACE || 'IT').toUpperCase())
-        : ((process.env.AMAZON_MARKETPLACE                           || 'IT').toUpperCase());
+      // Credenziali: master del profilo, altrimenti .env (lib/amazonCreds). Il tag della richiesta
+      // API viene dalla stessa fonte delle credenziali; il tag dei link resta quello del profilo.
+      const { creds } = await resolveAmazonCreds(uid, cfg);
+      const credId     = creds?.credentialId     ?? '';
+      const credSecret = creds?.credentialSecret ?? '';
+      const apiTag     = creds?.apiPartnerTag    ?? '';
+      const tag        = cfg.amazon?.affiliateTag     || ''; // tag dei link: sempre dell'utente, nessun fallback
+      const version    = creds?.version ?? '2.2';
+      const mktCode    = creds?.marketplaceCode ?? 'IT';
       const mktDomain  = MARKETPLACE_DOMAINS[mktCode] ?? 'www.amazon.it';
 
-      if (!credId || !credSecret || !tag) {
+      if (!credId || !credSecret || !tag || !apiTag) {
         for (const p of userPosts) results.push({ id: p.id as string, priceChanged: false });
         continue;
       }
@@ -203,7 +203,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
 
       for (const chunk of chunks) {
         const asins = chunk.map(p => p.product_id as string);
-        const prices = await fetchAmazonPrices(asins, credId, credSecret, tag, version, mktDomain);
+        const prices = await fetchAmazonPrices(asins, credId, credSecret, apiTag, version, mktDomain);
 
         for (const post of chunk) {
           const asin = (post.product_id as string).toUpperCase();
