@@ -3,6 +3,7 @@ import sql from '../../lib/db.js';
 import { redactSecrets } from '../../lib/redact.js';
 import { withErrorHandler, isAuthorizedJob } from '../_utils.js';
 import { checkPostPrice } from '../_priceCheck.js';
+import { resolveAmazonCreds } from '../../lib/amazonCreds.js';
 import { getProductEmoji } from '../_titleFormat.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
 import { esitoTelegram, decidiChiusura, registraChiusura, type EsitoTelegram } from '../../lib/esitoTelegram.js';
@@ -1198,6 +1199,8 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     if (publishingUsers.has(userId)) { skipped.push(`${userId}: run già in corso`); continue; }
     publishingUsers.add(userId);
     try {
+    // Credenziali Amazon del profilo: quelle del master (anche per i canali secondari), altrimenti .env.
+    const { creds: rowAmazonCreds } = await resolveAmazonCreds(userId, cfg);
 
     const oraI   = cfg.oraI   ?? '08:00';
     const oraF   = cfg.oraF   ?? '22:00';
@@ -1307,7 +1310,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       // Gli item immediate=true sono catturati in tempo reale dal tg-monitor: il prezzo era valido
       // al momento della pubblicazione nel canale sorgente (coupon, offerta flash, ecc.).
       if (!isMulti && candidatePost.platform !== 'aliexpress' && !candidate.immediate) {
-        const priceCheck = await checkPostPrice(candidatePost, cfg);
+        const priceCheck = await checkPostPrice(candidatePost, cfg, rowAmazonCreds);
         if (!priceCheck.valid) {
           console.log(`[autopost] prezzo scaduto userId=${userId} postId=${candidatePost.id}: ${priceCheck.reason}`);
           await sql`DELETE FROM autopost_queue WHERE id = ${candidate.id}`.catch(() => {});
@@ -2267,7 +2270,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
         if (pub.platform === 'aliexpress') continue;
         // Multi-post: terminati solo se sono errori di prezzo (customText contiene "ERRORE")
         if (pub.isMulti && !String(pub.customText ?? '').toUpperCase().includes('ERRORE')) continue;
-        const check = await checkPostPrice(pub as any, cfg).catch(() => ({ valid: true as const, currentPrice: undefined as number | undefined }));
+        const check = await checkPostPrice(pub as any, cfg, rowAmazonCreds).catch(() => ({ valid: true as const, currentPrice: undefined as number | undefined }));
         console.log(`[autopost] price-check ${pub.productId}: valid=${check.valid} price=${check.currentPrice ?? '-'} stored=${pub.discountedPrice} orig=${pub.originalPrice} chatId=${pub.chatId}`);
 
         // Registra il prezzo corrente nello storico anche se valido

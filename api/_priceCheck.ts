@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { parsePriceText } from '../lib/parsePrice.js';
+import type { AmazonCreds } from '../lib/amazonCreds.js';
 
 const TOKEN_ENDPOINTS: Record<string, string> = {
   '2.1': 'https://creatorsapi.auth.us-east-1.amazoncognito.com/oauth2/token',
@@ -114,6 +115,12 @@ const PRICE_TOLERANCE = 0.08;
 export async function checkPostPrice(
   post: Record<string, any>,
   cfg: Record<string, any>,
+  /**
+   * Credenziali già risolte con lib/amazonCreds (master → .env).
+   * undefined = comportamento storico (credenziali lette da cfg, poi .env).
+   * null = nessuna credenziale disponibile → controllo non eseguibile ({ valid: true }).
+   */
+  amazonCreds?: AmazonCreds | null,
   opts: { segnalaErroriApi?: boolean } = {},
 ): Promise<PriceCheckResult> {
   const storedPrice  = Number(post.discountedPrice);
@@ -124,12 +131,18 @@ export async function checkPostPrice(
     let currentPrice: number | null = null;
 
     if (post.platform === 'amazon' && post.productId) {
-      const userHasCreds = !!(cfg.amazon?.credentialId && cfg.amazon?.credentialSecret);
-      const credentialId     = cfg.amazon?.credentialId     || process.env.AMAZON_CREDENTIAL_ID     || '';
-      const credentialSecret = cfg.amazon?.credentialSecret || process.env.AMAZON_CREDENTIAL_SECRET || '';
-      const apiTag           = userHasCreds ? (cfg.amazon?.affiliateTag || '') : (process.env.AMAZON_AFFILIATE_TAG || '');
-      const version          = cfg.amazon?.version          || process.env.AMAZON_VERSION            || '2.2';
-      const marketplaceCode  = (cfg.amazon?.marketplace     || process.env.AMAZON_MARKETPLACE        || 'IT').toUpperCase();
+      let credentialId: string, credentialSecret: string, apiTag: string, version: string, marketplaceCode: string;
+      if (amazonCreds !== undefined) {
+        if (!amazonCreds) return { valid: true };
+        ({ credentialId, credentialSecret, apiPartnerTag: apiTag, version, marketplaceCode } = amazonCreds);
+      } else {
+        const userHasCreds = !!(cfg.amazon?.credentialId && cfg.amazon?.credentialSecret);
+        credentialId     = cfg.amazon?.credentialId     || process.env.AMAZON_CREDENTIAL_ID     || '';
+        credentialSecret = cfg.amazon?.credentialSecret || process.env.AMAZON_CREDENTIAL_SECRET || '';
+        apiTag           = userHasCreds ? (cfg.amazon?.affiliateTag || '') : (process.env.AMAZON_AFFILIATE_TAG || '');
+        version          = cfg.amazon?.version          || process.env.AMAZON_VERSION            || '2.2';
+        marketplaceCode  = (cfg.amazon?.marketplace     || process.env.AMAZON_MARKETPLACE        || 'IT').toUpperCase();
+      }
 
       if (!credentialId || !credentialSecret || !apiTag) return { valid: true };
 

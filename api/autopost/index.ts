@@ -4,6 +4,7 @@ import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
 import { withErrorHandler, allowMethods, requireUserId, isInternalRequest } from '../_utils.js';
 import { checkAndMarkHistoricalLow } from '../_historicalLow.js';
 import { checkPostPrice } from '../_priceCheck.js';
+import { resolveAmazonCreds } from '../../lib/amazonCreds.js';
 
 async function ensureColumns() {
   await sql`ALTER TABLE autopost_queue ADD COLUMN IF NOT EXISTS silenzioso boolean`.catch(() => {});
@@ -75,7 +76,8 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   if (postsForDb.length === 1 && firstPost?.platform !== 'aliexpress' && firstPost?.productId && !immediate && !hasCouponPrice && !hasPriceZero) {
     const [cfgRow] = await sql`SELECT data FROM settings WHERE user_id = ${userId}`.catch(() => [null]);
     const cfg = typeof cfgRow?.data === 'string' ? JSON.parse(cfgRow.data) : (cfgRow?.data ?? {});
-    const priceCheck = await checkPostPrice(firstPost, cfg).catch(() => ({ valid: true as const }));
+    const { creds: amazonCreds } = await resolveAmazonCreds(userId, cfg).catch(() => ({ creds: undefined as any }));
+    const priceCheck = await checkPostPrice(firstPost, cfg, amazonCreds).catch(() => ({ valid: true as const }));
     if (!priceCheck.valid) {
       res.status(422).json({ error: `Offerta scaduta: ${priceCheck.reason}` });
       return;

@@ -3,6 +3,7 @@ import { isAuthorizedJob } from '../_utils.js';
 import { generateTerminataImageServer } from '../_imageServer.js';
 import { buildMessage } from '../_buildMessage.js';
 import { checkPostPrice } from '../_priceCheck.js';
+import { resolveAmazonCreds, type AmazonCreds } from '../../lib/amazonCreds.js';
 import { generateTemplateImageServer, parseTemplateCfg, ensureReplyMarkupCol, terminataReplyMarkup } from './publish.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
 import { esitoTelegram, decidiChiusura, registraChiusura, type EsitoTelegram } from '../../lib/esitoTelegram.js';
@@ -57,8 +58,8 @@ async function scrapeAmazonPrice(domain: string, asin: string): Promise<number |
 
 // Ottieni prezzo corrente: prima PA API (via checkPostPrice), poi scraping HTML come fallback.
 // Ritorna { price, unavailable } — unavailable=true se il prodotto non è più su Amazon.
-async function getCurrentPrice(post: any, cfg: Record<string, any>): Promise<{ price: number | null; unavailable: boolean; nonVerificato?: boolean }> {
-  const check = await checkPostPrice(post, cfg, { segnalaErroriApi: true }).catch(() => null);
+async function getCurrentPrice(post: any, cfg: Record<string, any>, amazonCreds: AmazonCreds | null): Promise<{ price: number | null; unavailable: boolean; nonVerificato?: boolean }> {
+  const check = await checkPostPrice(post, cfg, amazonCreds, { segnalaErroriApi: true }).catch(() => null);
   // Errore dell'API o timeout: nessuna decisione, nessuno scraping, nessun conteggio verso la chiusura (si riprova al giro dopo)
   if (check === null || check.nonVerificato) return { price: null, unavailable: false, nonVerificato: true };
   // valid:false dalla PA API = prodotto non più disponibile → termina subito
@@ -311,6 +312,8 @@ export async function runPriceWatchCheck() {
   // Cache locale al run: productId → prezzo corrente trovato.
   // Evita di riscrape lo stesso ASIN più volte nello stesso ciclo (es. stesso prodotto su più canali).
   const runPriceCache = new Map<string, number | null>();
+  // Credenziali per profilo (master → .env), risolte una volta per ciclo
+  const runCredsCache = new Map<string, AmazonCreds | null>();
 
   for (const post of posts) {
     if (!post.productId) continue;
@@ -332,7 +335,9 @@ export async function runPriceWatchCheck() {
       if (now - lastTime < 90_000) continue;
       lastChecked.set(post.id, now);
 
-      const result = await getCurrentPrice(post, cfg);
+      const uid = String(post.user_id);
+      if (!runCredsCache.has(uid)) runCredsCache.set(uid, (await resolveAmazonCreds(uid, cfg)).creds);
+      const result = await getCurrentPrice(post, cfg, runCredsCache.get(uid) ?? null);
       if (result.nonVerificato) {
         console.log(`[price-watch] ${post.productId}: prezzo non verificabile (errore API), riprovo al prossimo giro`);
         continue;
