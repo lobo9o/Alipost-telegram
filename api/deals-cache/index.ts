@@ -2,6 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { withErrorHandler, requireUserId, getUserId, isAuthorizedJob } from '../_utils.js';
 import { getToken, runAmazonSearch, runBrandKeywordsSearch, DEFAULT_BRAND_KEYWORDS, MARKETPLACE_DOMAINS, MARKETPLACE_CURRENCY } from '../_amazonSearch.js';
 import sql from '../../lib/db.js';
+import { resolveAmazonCreds, searchLinkTag, hasUnexpectedEnvTag } from '../../lib/amazonCreds.js';
 
 // Aggiornamento pianificato: timer interno del server oppure CRON_SECRET (confronto a tempo costante).
 // Una chiamata interna per conto di un utente (x-internal-user-id) resta un aggiornamento del suo profilo.
@@ -56,6 +57,18 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       SELECT MAX(found_at) AS last_found FROM deals_cache
       WHERE user_id = ${userId} AND platform = ${platform}
     `;
+
+    // Non mostrare offerte salvate con il tag di sistema (.env) se per questo profilo non è previsto:
+    // aggiungerle dalla pagina pubblicherebbe link con il tag sbagliato. Il prossimo refresh
+    // (ogni 4 h) le riscrive con il tag corretto; la tabella non viene toccata qui.
+    if (platform === 'amazon' && rows.length) {
+      const [sRow] = await sql`SELECT data FROM settings WHERE user_id = ${userId}`.catch(() => [] as any[]);
+      const pCfg = sRow?.data ? (typeof sRow.data === 'string' ? JSON.parse(sRow.data) : sRow.data) : {};
+      const { creds, masterCfg } = await resolveAmazonCreds(userId, pCfg);
+      const before = rows.length;
+      rows = rows.filter((r: any) => !hasUnexpectedEnvTag(String(r.affiliateUrl || r.url || ''), userId, pCfg, masterCfg, creds)) as typeof rows;
+      if (rows.length < before) console.log(`[deals-cache] GET ${userId}: ${before - rows.length} offerte nascoste (tag di sistema non previsto per il profilo)`);
+    }
 
     res.json({
       products: rows.map((r: any) => ({ ...r, platform, rating: '' })),
@@ -168,18 +181,20 @@ async function refreshUserCacheUnlocked(userId: string): Promise<void> {
   if (!settingsRow) return;
   const cfg = (typeof settingsRow.data === 'string' ? JSON.parse(settingsRow.data) : settingsRow.data) as Record<string, any>;
 
-  const userHasCreds = !!(cfg.amazon?.credentialId && cfg.amazon?.credentialSecret);
-  const credentialId     = (cfg.amazon?.credentialId     || process.env.AMAZON_CREDENTIAL_ID     || '').trim();
-  const credentialSecret = (cfg.amazon?.credentialSecret || process.env.AMAZON_CREDENTIAL_SECRET || '').trim();
-  const affiliateTag     = (cfg.amazon?.affiliateTag || process.env.AMAZON_AFFILIATE_TAG || '').trim();
-  const version          = userHasCreds
-    ? (cfg.amazon?.version || process.env.AMAZON_VERSION || '2.2')
-    : (process.env.AMAZON_VERSION || '2.2');
-  const marketplaceCode   = ((cfg.amazon?.marketplace || process.env.AMAZON_MARKETPLACE || 'IT').toUpperCase());
+  // Credenziali: master del profilo, altrimenti .env (lib/amazonCreds).
+  // apiTag = partnerTag delle richieste (stessa fonte delle credenziali);
+  // affiliateTag = tag dei link: profilo, poi master, .env solo con credenziali .env.
+  const { creds, masterCfg } = await resolveAmazonCreds(userId, cfg);
+  const credentialId     = creds?.credentialId     ?? '';
+  const credentialSecret = creds?.credentialSecret ?? '';
+  const apiTag           = creds?.apiPartnerTag    ?? '';
+  const affiliateTag     = searchLinkTag(userId, cfg, masterCfg, creds);
+  const version          = creds?.version ?? '2.2';
+  const marketplaceCode   = creds?.marketplaceCode ?? 'IT';
   const marketplaceDomain = MARKETPLACE_DOMAINS[marketplaceCode] ?? 'www.amazon.it';
   const currency          = MARKETPLACE_CURRENCY[marketplaceCode] ?? 'EUR';
 
-  if (!credentialId || !credentialSecret || !affiliateTag) {
+  if (!credentialId || !credentialSecret || !affiliateTag || !apiTag) {
     console.log(`[deals-cache] refresh saltato userId=${userId}: credenziali Amazon mancanti`);
     return;
   }
@@ -217,7 +232,8 @@ async function refreshUserCacheUnlocked(userId: string): Promise<void> {
         includeGoldbox: block === 1,
         merchant: merchantFilter !== 'all' ? merchantFilter : undefined,
         minRating: minRating > 0 ? minRating : undefined,
-      }
+      },
+      apiTag,
     );
     for (const p of products) {
       if (!seenAsins.has(p.productId)) { seenAsins.add(p.productId); allProducts.push(p); }
@@ -239,7 +255,8 @@ async function refreshUserCacheUnlocked(userId: string): Promise<void> {
         merchant: merchantFilter !== 'all' ? merchantFilter : undefined,
         minRating: minRating > 0 ? minRating : undefined,
         searchIndexes: searchIndexes.length > 0 ? searchIndexes : undefined,
-      }
+      },
+      apiTag,
     );
     for (const p of brandProducts) {
       if (!seenAsins.has(p.productId)) { seenAsins.add(p.productId); allProducts.push(p); }

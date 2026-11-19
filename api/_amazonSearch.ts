@@ -325,7 +325,11 @@ export async function runAmazonSearch(
   currency: string,
   affiliateTag: string,
   params: SearchParams,
+  /** partnerTag delle richieste API (deve appartenere all'account delle credenziali).
+   *  Se assente si usa affiliateTag, come prima. affiliateTag resta il tag dei link. */
+  apiPartnerTag?: string,
 ): Promise<{ products: DealProduct[]; anyPageHadResults: boolean }> {
+  const requestTag = apiPartnerTag || affiliateTag;
   const {
     keywords = '', minDiscount = 0, maxDiscount = 0,
     minPrice = 0, maxPrice = 0, sortBy = 'Featured',
@@ -334,7 +338,7 @@ export async function runAmazonSearch(
   } = params;
 
   const baseBody: Record<string, any> = {
-    partnerTag: affiliateTag, partnerType: 'associates',
+    partnerTag: requestTag, partnerType: 'associates',
     resources: SEARCH_RESOURCES,
   };
   if (keywords)              baseBody.keywords         = keywords;
@@ -373,7 +377,7 @@ export async function runAmazonSearch(
 
     const goldboxPromise = (includeGoldbox && pageBlock === 1)
       ? fetchGoldboxAsins(marketplaceDomain)
-          .then(asins => asins.length ? getItemsByAsins(token, marketplaceDomain, asins, affiliateTag) : [])
+          .then(asins => asins.length ? getItemsByAsins(token, marketplaceDomain, asins, requestTag) : [])
           .catch(() => [] as any[])
       : Promise.resolve([] as any[]);
 
@@ -423,9 +427,11 @@ export async function runBrandKeywordsSearch(
   affiliateTag: string,
   brandKeywords: string[],
   opts: { merchant?: string; minRating?: number; searchIndexes?: string[] } = {},
+  /** partnerTag delle richieste API; se assente si usa affiliateTag, come prima. */
+  apiPartnerTag?: string,
 ): Promise<DealProduct[]> {
   const baseBody: Record<string, any> = {
-    partnerTag: affiliateTag, partnerType: 'associates',
+    partnerTag: apiPartnerTag || affiliateTag, partnerType: 'associates',
     resources: SEARCH_RESOURCES,
     minSavingPercent: 1,
     itemPage: 1,

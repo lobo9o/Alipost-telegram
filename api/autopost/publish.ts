@@ -3,7 +3,7 @@ import sql from '../../lib/db.js';
 import { redactSecrets } from '../../lib/redact.js';
 import { withErrorHandler, isAuthorizedJob } from '../_utils.js';
 import { checkPostPrice } from '../_priceCheck.js';
-import { resolveAmazonCreds } from '../../lib/amazonCreds.js';
+import { resolveAmazonCreds, hasUnexpectedEnvTag } from '../../lib/amazonCreds.js';
 import { getProductEmoji } from '../_titleFormat.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
 import { esitoTelegram, decidiChiusura, registraChiusura, type EsitoTelegram } from '../../lib/esitoTelegram.js';
@@ -1200,7 +1200,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     publishingUsers.add(userId);
     try {
     // Credenziali Amazon del profilo: quelle del master (anche per i canali secondari), altrimenti .env.
-    const { creds: rowAmazonCreds } = await resolveAmazonCreds(userId, cfg);
+    const { creds: rowAmazonCreds, masterCfg: rowMasterCfg } = await resolveAmazonCreds(userId, cfg);
 
     const oraI   = cfg.oraI   ?? '08:00';
     const oraF   = cfg.oraF   ?? '22:00';
@@ -1487,14 +1487,19 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       `;
 
       // Filtra: già pubblicati, categoria (fix null), no dupe cat, keyword diversity
+      let skippedEnvTag = 0;
       let candidates = cacheRows.filter((r: any) => {
         if (recentAmzIds.has(String(r.product_id))) return false;
+        // Mai pubblicare dal pool un link con il tag di sistema (.env) se per questo profilo
+        // non è previsto (né suo, né del master, né credenziali .env).
+        if (hasUnexpectedEnvTag(String(r.affiliate_url || r.url || ''), userId, cfg, rowMasterCfg, rowAmazonCreds)) { skippedEnvTag++; return false; }
         if (searchIdxs.length > 0 && !searchIdxs.includes(String(r.search_index ?? ''))) return false;
         if (noDupeCat && lastCategory && String(r.category) === lastCategory) return false;
         const candKws = extractKeywords(String(r.title ?? ''));
         if (recentKwSets.some(kws => [...candKws].filter(w => kws.has(w)).length >= 2)) return false;
         return true;
       });
+      if (skippedEnvTag) console.log(`[autopost] pool ${userId}: ${skippedEnvTag} offerte escluse (link con tag di sistema non previsto per il profilo)`);
 
       // Ordina per score o per sconto
       if (sortMode === 'score') {

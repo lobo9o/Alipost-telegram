@@ -2,6 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { withErrorHandler, allowMethods, requireUserId } from '../_utils.js';
 import { getToken, runAmazonSearch, MARKETPLACE_DOMAINS, MARKETPLACE_CURRENCY, PAGES_PER_CATEGORY } from '../_amazonSearch.js';
 import sql from '../../lib/db.js';
+import { resolveAmazonCreds, searchLinkTag } from '../../lib/amazonCreds.js';
 
 async function saveToCache(userId: string, products: any[]): Promise<void> {
   if (!products.length) return;
@@ -39,15 +40,16 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   const rawData = settingsRow?.data ?? {};
   const cfg = (typeof rawData === 'string' ? JSON.parse(rawData) : rawData) as Record<string, any>;
 
-  const userHasCreds     = !!(cfg.amazon?.credentialId && cfg.amazon?.credentialSecret);
-  const credentialId     = (cfg.amazon?.credentialId     || process.env.AMAZON_CREDENTIAL_ID     || '').trim();
-  const credentialSecret = (cfg.amazon?.credentialSecret || process.env.AMAZON_CREDENTIAL_SECRET || '').trim();
-  const apiTag           = userHasCreds ? (cfg.amazon?.affiliateTag || '') : (process.env.AMAZON_AFFILIATE_TAG || '');
-  const affiliateTag     = (cfg.amazon?.affiliateTag || process.env.AMAZON_AFFILIATE_TAG || '').trim();
-  const version          = userHasCreds
-    ? (cfg.amazon?.version || process.env.AMAZON_VERSION || '2.2')
-    : (process.env.AMAZON_VERSION || '2.2');
-  const marketplaceCode   = ((cfg.amazon?.marketplace || process.env.AMAZON_MARKETPLACE || 'IT').toUpperCase());
+  // Credenziali: master del profilo, altrimenti .env (lib/amazonCreds).
+  // apiTag = partnerTag delle richieste (stessa fonte delle credenziali);
+  // affiliateTag = tag dei link: profilo, poi master, .env solo con credenziali .env.
+  const { creds, masterCfg } = await resolveAmazonCreds(userId, cfg);
+  const credentialId     = creds?.credentialId     ?? '';
+  const credentialSecret = creds?.credentialSecret ?? '';
+  const apiTag           = creds?.apiPartnerTag    ?? '';
+  const affiliateTag     = searchLinkTag(userId, cfg, masterCfg, creds);
+  const version          = creds?.version ?? '2.2';
+  const marketplaceCode   = creds?.marketplaceCode ?? 'IT';
   const marketplaceDomain = MARKETPLACE_DOMAINS[marketplaceCode] ?? 'www.amazon.it';
   const currency          = MARKETPLACE_CURRENCY[marketplaceCode] ?? 'EUR';
 
@@ -73,7 +75,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   const { products, anyPageHadResults } = await runAmazonSearch(token, marketplaceDomain, currency, affiliateTag, {
     keywords, minDiscount, maxDiscount, minPrice, maxPrice, sortBy,
     searchIndexes, pageBlock, includeGoldbox: true,
-  });
+  }, apiTag);
 
   // Salva in cache solo al blocco 1 (evita duplicati con reset)
   if (pageBlock === 1) saveToCache(userId, products).catch(() => {});
