@@ -81,11 +81,13 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       return;
     }
 
-    // Modalità cron: aggiorna tutti gli utenti con auto-publish attivo (fire-and-forget)
+    // Modalità cron: aggiorna la cache Amazon dei profili con "Pubblica Amazon auto" attivo
+    // (fire-and-forget). refreshUserCache cerca solo su Amazon: i profili con solo
+    // "Pubblica AliExpress auto" non vanno inclusi. La ricerca AliExpress automatica
+    // avviene altrove (autopost/publish.ts, a coda vuota) e rispetta già il suo interruttore.
     const activeUsers = await sql`
       SELECT user_id FROM settings
       WHERE (data->>'dealSearch')::jsonb->>'autoPublishAmazon' = 'true'
-         OR (data->>'dealSearch')::jsonb->>'autoPublishAliexpress' = 'true'
     `;
     console.log(`[deals-cache] cron refresh avviato per ${activeUsers.length} utenti`);
     for (const u of activeUsers) {
