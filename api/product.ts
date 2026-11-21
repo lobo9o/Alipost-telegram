@@ -7,18 +7,10 @@ import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { getProductEmoji, shortenTitle } from './_titleFormat.js';
+import { getCreatorsToken, creatorsFetch, noteCreatorsRetry, LEGACY_PACING_MS } from '../lib/amazonToken.js';
 
 const execFileAsync = promisify(execFile);
 
-// Token endpoints per versione credenziale
-const TOKEN_ENDPOINTS: Record<string, string> = {
-  '2.1': 'https://creatorsapi.auth.us-east-1.amazoncognito.com/oauth2/token',
-  '2.2': 'https://creatorsapi.auth.eu-south-2.amazoncognito.com/oauth2/token',
-  '2.3': 'https://creatorsapi.auth.us-west-2.amazoncognito.com/oauth2/token',
-  '3.1': 'https://api.amazon.com/auth/o2/token',
-  '3.2': 'https://api.amazon.co.uk/auth/o2/token',
-  '3.3': 'https://api.amazon.co.jp/auth/o2/token',
-};
 
 const MARKETPLACE_DOMAINS: Record<string, string> = {
   IT: 'www.amazon.it',
@@ -31,42 +23,10 @@ const MARKETPLACE_DOMAINS: Record<string, string> = {
   CA: 'www.amazon.ca',
 };
 
+// Token dalla cache condivisa (lib/amazonToken.ts): prima veniva chiesto a ogni prodotto
+// e la risposta (con parte del token) finiva nei log.
 async function getToken(credentialId: string, credentialSecret: string, version: string): Promise<string> {
-  const tokenUrl = TOKEN_ENDPOINTS[version];
-  if (!tokenUrl) throw new Error(`Versione credenziale non supportata: ${version}`);
-
-  const isCognito = version.startsWith('2');
-  let res: Response;
-
-  if (isCognito) {
-    const basic = Buffer.from(`${credentialId}:${credentialSecret}`).toString('base64');
-    res = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Authorization': `Basic ${basic}`,
-      },
-      body: 'grant_type=client_credentials&scope=creatorsapi%2Fdefault',
-    });
-  } else {
-    // LWA (v3.x) — OAuth2 standard: application/x-www-form-urlencoded
-    res = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'client_credentials',
-        client_id: credentialId,
-        client_secret: credentialSecret,
-        scope: 'creatorsapi::default',
-      }).toString(),
-    });
-  }
-
-  const tokenText = await res.text();
-  // Mai registrare la risposta: con status 200 contiene il token di accesso
-  if (!res.ok) throw new Error(`Errore token Amazon (${res.status})${upstreamDetail(tokenText)}`);
-  const data = JSON.parse(tokenText) as { access_token: string };
-  return data.access_token;
+  return getCreatorsToken(credentialId, credentialSecret, version);
 }
 
 async function creatorsGetItem(
@@ -105,7 +65,8 @@ async function creatorsGetItem(
   // Retry con backoff su 429 (rate limit)
   const delays = [2000, 5000, 10000];
   for (let attempt = 0; attempt <= delays.length; attempt++) {
-    const res = await fetch(apiUrl, { method: 'POST', headers, body: JSON.stringify(requestBody) });
+    if (attempt > 0) noteCreatorsRetry(credentialId, 'getItems');
+    const res = await creatorsFetch(apiUrl, { method: 'POST', headers, body: JSON.stringify(requestBody) }, 'getItems', { pacingMs: attempt === 0 ? LEGACY_PACING_MS : 0 });
     const responseText = await res.text();
 
     console.log('[product] SUMMARY', JSON.stringify({

@@ -5,6 +5,7 @@ import { withErrorHandler, allowMethods, requireUserId, isAuthorizedJob, isInter
 import { buildMessage } from '../_buildMessage.js';
 import { keyboardForPublishedId } from '../autopost/publish.js';
 import { resolveAmazonCreds } from '../../lib/amazonCreds.js';
+import { getCreatorsToken, creatorsFetch, LEGACY_PACING_MS } from '../../lib/amazonToken.js';
 
 // ── Ensure published_posts table exists (idempotent) ─────────────────────────
 async function ensurePublishedTable() {
@@ -35,39 +36,10 @@ async function ensurePublishedTable() {
   await sql`ALTER TABLE published_posts ADD COLUMN IF NOT EXISTS generated_image TEXT`.catch(() => {});
 }
 
-const TOKEN_URLS: Record<string, string> = {
-  '2.1': 'https://creatorsapi.auth.us-east-1.amazoncognito.com/oauth2/token',
-  '2.2': 'https://creatorsapi.auth.eu-south-2.amazoncognito.com/oauth2/token',
-  '2.3': 'https://creatorsapi.auth.us-west-2.amazoncognito.com/oauth2/token',
-  '3.1': 'https://api.amazon.com/auth/o2/token',
-  '3.2': 'https://api.amazon.co.uk/auth/o2/token',
-  '3.3': 'https://api.amazon.co.jp/auth/o2/token',
-};
 
 async function getAmazonToken(credId: string, credSecret: string, version: string): Promise<string | null> {
-  const url = TOKEN_URLS[version];
-  if (!url) return null;
-  try {
-    let res: Response;
-    if (version.startsWith('2')) {
-      const basic = Buffer.from(`${credId}:${credSecret}`).toString('base64');
-      res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Authorization': `Basic ${basic}` },
-        body: 'grant_type=client_credentials&scope=creatorsapi%2Fdefault',
-      });
-    } else {
-      // LWA (v3.x) — Amazon Creators API usa JSON body con scope ::
-      res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ grant_type: 'client_credentials', client_id: credId, client_secret: credSecret, scope: 'creatorsapi::default' }),
-      });
-    }
-    if (!res.ok) return null;
-    const data = await res.json() as { access_token: string };
-    return data.access_token ?? null;
-  } catch { return null; }
+  // Cache condivisa; null in caso di errore come prima
+  return getCreatorsToken(credId, credSecret, version).catch(() => null);
 }
 
 // Fetches current prices for up to 10 ASINs — returns { ASIN: price }
@@ -77,7 +49,7 @@ async function fetchAmazonPrices(
   const token = await getAmazonToken(credId, credSecret, version);
   if (!token) return {};
   try {
-    const res = await fetch('https://creatorsapi.amazon/catalog/v1/getItems', {
+    const res = await creatorsFetch('https://creatorsapi.amazon/catalog/v1/getItems', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -91,7 +63,7 @@ async function fetchAmazonPrices(
         partnerType: 'associates',
         resources: ['offersV2.listings.price'],
       }),
-    });
+    }, 'getItems', { pacingMs: LEGACY_PACING_MS });
     if (!res.ok) return {};
     const data = await res.json() as any;
     const items: any[] = data?.itemsResult?.items ?? data?.ItemsResult?.Items ?? [];

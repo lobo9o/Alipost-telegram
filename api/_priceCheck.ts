@@ -1,15 +1,8 @@
 import crypto from 'crypto';
 import { parsePriceText } from '../lib/parsePrice.js';
 import type { AmazonCreds } from '../lib/amazonCreds.js';
+import { getCreatorsToken, creatorsFetch, LEGACY_PACING_MS } from '../lib/amazonToken.js';
 
-const TOKEN_ENDPOINTS: Record<string, string> = {
-  '2.1': 'https://creatorsapi.auth.us-east-1.amazoncognito.com/oauth2/token',
-  '2.2': 'https://creatorsapi.auth.eu-south-2.amazoncognito.com/oauth2/token',
-  '2.3': 'https://creatorsapi.auth.us-west-2.amazoncognito.com/oauth2/token',
-  '3.1': 'https://api.amazon.com/auth/o2/token',
-  '3.2': 'https://api.amazon.co.uk/auth/o2/token',
-  '3.3': 'https://api.amazon.co.jp/auth/o2/token',
-};
 
 const MARKETPLACE_DOMAINS: Record<string, string> = {
   IT: 'www.amazon.it', US: 'www.amazon.com', DE: 'www.amazon.de',
@@ -25,37 +18,17 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 async function getAmazonToken(credentialId: string, credentialSecret: string, version: string): Promise<string> {
-  const tokenUrl = TOKEN_ENDPOINTS[version];
-  if (!tokenUrl) throw new Error(`Versione non supportata: ${version}`);
-  const isCognito = version.startsWith('2');
-  let res: Response;
-  if (isCognito) {
-    const basic = Buffer.from(`${credentialId}:${credentialSecret}`).toString('base64');
-    res = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Authorization': `Basic ${basic}` },
-      body: 'grant_type=client_credentials&scope=creatorsapi%2Fdefault',
-    });
-  } else {
-    res = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ grant_type: 'client_credentials', client_id: credentialId, client_secret: credentialSecret, scope: 'creatorsapi::default' }).toString(),
-    });
-  }
-  if (!res.ok) throw new Error(`Token Amazon (${res.status})`);
-  const data = await res.json() as { access_token: string };
-  return data.access_token;
+  return getCreatorsToken(credentialId, credentialSecret, version);
 }
 
 async function fetchAmazonPrice(asin: string, credentialId: string, credentialSecret: string, partnerTag: string, version: string, marketplaceCode: string, segnalaErroriApi = false): Promise<number | null> {
   const domain = MARKETPLACE_DOMAINS[marketplaceCode] ?? 'www.amazon.it';
   const token = await getAmazonToken(credentialId, credentialSecret, version);
-  const res = await fetch('https://creatorsapi.amazon/catalog/v1/getItems', {
+  const res = await creatorsFetch('https://creatorsapi.amazon/catalog/v1/getItems', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}`, 'x-marketplace': domain, 'User-Agent': 'creatorsapi-nodejs-sdk/1.2.0' },
     body: JSON.stringify({ itemIds: [asin], partnerTag, partnerType: 'associates', resources: ['offersV2.listings.price'] }),
-  });
+  }, 'getItems', { pacingMs: LEGACY_PACING_MS });
   // Con segnalaErroriApi (solo price-watch) un errore dell'API (429, 5xx, …) non è "prezzo assente": eccezione → nessuna decisione
   if (!res.ok) { if (segnalaErroriApi) throw new Error(`Creators API ${res.status}`); return null; }
   const data = await res.json() as any;

@@ -1,14 +1,8 @@
 // Logica di ricerca Amazon condivisa tra amazon-deals e deals-cache
 import { upstreamDetail, redactSecrets } from '../lib/redact.js';
+import { getCreatorsToken, creatorsFetch } from '../lib/amazonToken.js';
 
-export const TOKEN_ENDPOINTS: Record<string, string> = {
-  '2.1': 'https://creatorsapi.auth.us-east-1.amazoncognito.com/oauth2/token',
-  '2.2': 'https://creatorsapi.auth.eu-south-2.amazoncognito.com/oauth2/token',
-  '2.3': 'https://creatorsapi.auth.us-west-2.amazoncognito.com/oauth2/token',
-  '3.1': 'https://api.amazon.com/auth/o2/token',
-  '3.2': 'https://api.amazon.co.uk/auth/o2/token',
-  '3.3': 'https://api.amazon.co.jp/auth/o2/token',
-};
+export { TOKEN_ENDPOINTS } from '../lib/amazonToken.js';
 
 export const MARKETPLACE_DOMAINS: Record<string, string> = {
   IT: 'www.amazon.it', US: 'www.amazon.com', DE: 'www.amazon.de',
@@ -111,35 +105,10 @@ export interface DealProduct {
   brandKeyword: string;
 }
 
+// Token dalla cache condivisa (lib/amazonToken.ts). creatorsFetch rinnova da solo il token
+// passato come stringa se scade durante un job lungo (es. refresh deals-cache).
 export async function getToken(credentialId: string, credentialSecret: string, version: string): Promise<string> {
-  const tokenUrl = TOKEN_ENDPOINTS[version];
-  if (!tokenUrl) throw new Error(`Versione non supportata: ${version}`);
-  const isCognito = version.startsWith('2');
-
-  let res: Response;
-  if (isCognito) {
-    const basic = Buffer.from(`${credentialId}:${credentialSecret}`).toString('base64');
-    res = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Authorization': `Basic ${basic}` },
-      body: 'grant_type=client_credentials&scope=creatorsapi%2Fdefault',
-    });
-  } else {
-    res = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'client_credentials',
-        client_id: credentialId,
-        client_secret: credentialSecret,
-        scope: 'creatorsapi::default',
-      }).toString(),
-    });
-  }
-
-  const text = await res.text();
-  if (!res.ok) throw new Error(`Token Amazon (${res.status})${upstreamDetail(text)}`);
-  return (JSON.parse(text) as { access_token: string }).access_token;
+  return getCreatorsToken(credentialId, credentialSecret, version);
 }
 
 export function pick(obj: unknown, ...keys: string[]): unknown {
@@ -154,7 +123,7 @@ export async function searchOne(
   marketplaceDomain: string,
   body: Record<string, any>,
 ): Promise<{ products: any[]; total: number }> {
-  const apiRes = await fetch('https://creatorsapi.amazon/catalog/v1/searchItems', {
+  const apiRes = await creatorsFetch('https://creatorsapi.amazon/catalog/v1/searchItems', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -163,7 +132,7 @@ export async function searchOne(
       'User-Agent': 'creatorsapi-nodejs-sdk/1.2.0',
     },
     body: JSON.stringify(body),
-  });
+  }, 'searchItems');
   const text = await apiRes.text();
   const label = `${body.searchIndex ?? 'noIdx'} p${body.itemPage}`;
   console.log('[amazon-search]', label, apiRes.status, apiRes.ok ? redactSecrets(text.slice(0, 100)) : upstreamDetail(text));
@@ -229,7 +198,7 @@ export async function getItemsByAsins(
         itemIds: batch, partnerTag: affiliateTag, partnerType: 'associates',
         resources,
       });
-      const apiRes = await fetch('https://creatorsapi.amazon/catalog/v1/getItems', {
+      const apiRes = await creatorsFetch('https://creatorsapi.amazon/catalog/v1/getItems', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -238,7 +207,7 @@ export async function getItemsByAsins(
           'User-Agent': 'creatorsapi-nodejs-sdk/1.2.0',
         },
         body,
-      });
+      }, 'getItems');
       if (!apiRes.ok) continue;
       const data = await apiRes.json() as any;
       const items = (data.itemsResult?.items ?? data.ItemsResult?.Items ?? []) as any[];
