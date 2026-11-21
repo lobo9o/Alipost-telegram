@@ -85,10 +85,25 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     // (fire-and-forget). refreshUserCache cerca solo su Amazon: i profili con solo
     // "Pubblica AliExpress auto" non vanno inclusi. La ricerca AliExpress automatica
     // avviene altrove (autopost/publish.ts, a coda vuota) e rispetta già il suo interruttore.
-    const activeUsers = await sql`
+    const amazonAutoUsers = await sql`
       SELECT user_id FROM settings
       WHERE (data->>'dealSearch')::jsonb->>'autoPublishAmazon' = 'true'
     `;
+    // Utenti bloccati dall'admin: nessuna ricerca automatica per nessuno dei loro profili.
+    // Stessa regola del ciclo di pubblicazione (autopost/publish.ts, blockedRoots):
+    // conta il flag `blocked` sul profilo master (user_id senza ':').
+    const rootRows = await sql`SELECT user_id, data FROM settings WHERE user_id NOT LIKE ${'%:%'}`;
+    const blockedRoots = new Set<string>(
+      (rootRows as any[])
+        .filter((r: any) => {
+          const c = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data ?? {});
+          return !!c.blocked;
+        })
+        .map((r: any) => String(r.user_id)),
+    );
+    const activeUsers = (amazonAutoUsers as any[]).filter((u: any) => !blockedRoots.has(String(u.user_id).split(':')[0]));
+    const skippedBlocked = amazonAutoUsers.length - activeUsers.length;
+    if (skippedBlocked) console.log(`[deals-cache] cron: ${skippedBlocked} profili esclusi (utente bloccato dall'admin)`);
     console.log(`[deals-cache] cron refresh avviato per ${activeUsers.length} utenti`);
     for (const u of activeUsers) {
       refreshUserCache(String(u.user_id)).catch((e: any) =>
