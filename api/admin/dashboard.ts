@@ -35,6 +35,33 @@ function deepMerge(target: any, source: any): any {
   return out;
 }
 
+// Aggiornamento senza perdite per le operazioni admin che modificano una riga di settings.
+// Rilegge la riga, applica la STESSA trasformazione di prima e scrive solo se nel frattempo
+// nessuno l'ha cambiata (confronto sull'intero valore jsonb); altrimenti riprova da capo.
+// Così un salvataggio contemporaneo dell'utente o un'altra operazione admin (es. blocco)
+// non vengono sovrascritti con dati vecchi.
+async function updateSettingsSafely(
+  profileId: string,
+  transform: (cfg: Record<string, any>) => Record<string, any>,
+): Promise<{ found: false } | { found: true; conflict: true } | { found: true; conflict: false; cfg: Record<string, any> }> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const [row] = await sql`SELECT data FROM settings WHERE user_id = ${profileId}`;
+    if (!row) return { found: false };
+    const current = row.data;
+    const cfg = typeof current === 'string' ? JSON.parse(current) : (current ?? {});
+    const next = transform(JSON.parse(JSON.stringify(cfg)));
+    const written = await sql`
+      UPDATE settings SET data = ${sql.json(next)}, updated_at = NOW()
+      WHERE user_id = ${profileId} AND data = ${sql.json(current)}
+      RETURNING user_id
+    `;
+    if (written.length) return { found: true, conflict: false, cfg: next };
+    await new Promise(r => setTimeout(r, 20 + Math.floor(Math.random() * 30)));
+  }
+  console.warn(`[admin] ${profileId}: impostazioni modificate di continuo durante il salvataggio, rinuncio`);
+  return { found: true, conflict: true };
+}
+
 async function getData() {
   const [settingsRows, postStats] = await Promise.all([
     sql`SELECT user_id, data, updated_at FROM settings ORDER BY user_id`,
@@ -613,14 +640,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const profileId = String(body.profileId ?? '');
       const channelId = String(body.channelId ?? '');
       if (!profileId || !channelId) { res.status(400).json({ error: 'profileId/channelId mancanti' }); return; }
-      const [row] = await sql`SELECT data FROM settings WHERE user_id = ${profileId}`;
-      if (!row) { res.status(404).json({ error: 'Profilo non trovato' }); return; }
-      const cfg = typeof row.data === 'string' ? JSON.parse(row.data) : (row.data ?? {});
-      cfg.channels = ((cfg.channels as string[]) || []).filter((c: string) => c !== channelId);
-      await sql`UPDATE settings SET data = ${JSON.stringify(cfg)}, updated_at = NOW() WHERE user_id = ${profileId}`;
+      const result = await updateSettingsSafely(profileId, cfg => {
+        cfg.channels = ((cfg.channels as string[]) || []).filter((c: string) => c !== channelId);
+        return cfg;
+      });
+      if (!result.found) { res.status(404).json({ error: 'Profilo non trovato' }); return; }
+      if (result.conflict) { res.status(409).json({ error: 'Profilo modificato nello stesso momento, riprova' }); return; }
       // If secondary profile has no channels left, delete it
-      if (profileId.includes(':') && cfg.channels.length === 0) {
-        await sql`DELETE FROM settings WHERE user_id = ${profileId}`;
+      // (solo se nessuno l'ha modificato dopo la rimozione del canale)
+      if (profileId.includes(':') && result.cfg.channels.length === 0) {
+        await sql`DELETE FROM settings WHERE user_id = ${profileId} AND data = ${sql.json(result.cfg)}`;
       }
       res.json({ ok: true });
       return;
@@ -641,10 +670,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const profileId = String(body.profileId ?? '');
       const patch = body.patch as Record<string, any> ?? {};
       if (!profileId) { res.status(400).json({ error: 'profileId mancante' }); return; }
-      const [row] = await sql`SELECT data FROM settings WHERE user_id = ${profileId}`;
-      const existing = row ? (typeof row.data === 'string' ? JSON.parse(row.data) : (row.data ?? {})) : {};
-      const updated = deepMerge(existing, patch);
-      await sql`UPDATE settings SET data = ${JSON.stringify(updated)}, updated_at = NOW() WHERE user_id = ${profileId}`;
+      const result = await updateSettingsSafely(profileId, existing => deepMerge(existing, patch));
+      if (result.found && result.conflict) { res.status(409).json({ error: 'Profilo modificato nello stesso momento, riprova' }); return; }
+      // Profilo senza riga: come prima, nessuna riga creata e risposta ok
       res.json({ ok: true });
       return;
     }
