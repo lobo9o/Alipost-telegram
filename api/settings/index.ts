@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
 import { withErrorHandler, allowMethods, requireUserId } from '../_utils.js';
+import { stripAdminOnlyFields, keepAdminFieldsSql } from '../../lib/adminFields.js';
 
 // Campi condivisi dal profilo primario — mai salvati nei profili secondari
 const SHARED_AMAZON_FIELDS = ['credentialId', 'credentialSecret', 'marketplace', 'version'] as const;
@@ -45,8 +46,8 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     const size = JSON.stringify(data).length;
     console.log('[settings] GET userId:', userId, 'rows:', rows.length, 'size:', size);
     if (size > 10_000) {
-      console.warn('[settings] data troppo grande — reset a {}');
-      await sql`UPDATE settings SET data = ${sql.json({})}, updated_at = now() WHERE user_id = ${userId}`;
+      console.warn('[settings] data troppo grande — reset a {} (campi admin conservati)');
+      await sql`UPDATE settings SET data = ${keepAdminFieldsSql()}, updated_at = now() WHERE user_id = ${userId}`;
       res.json({ _publishedCount: 0 });
       return;
     }
@@ -106,13 +107,18 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   const data = req.body as Record<string, any>;
   const channels = Array.isArray(data?.channels) ? data.channels.filter((c: string) => typeof c === 'string' && c.trim()) : [];
   // Per i profili secondari, rimuovi le credenziali condivise (vengono sempre dal primario)
-  const toSave = isSecondary ? stripSharedCreds({ ...data, channels }) : { ...data, channels };
-  console.log('[settings] SAVE userId:', userId, 'channels:', channels, 'secondary:', isSecondary);
-  const existing = await sql`SELECT id FROM settings WHERE user_id = ${userId}`;
-  if (existing.length > 0) {
-    await sql`UPDATE settings SET data = ${sql.json(toSave)}, updated_at = now() WHERE user_id = ${userId}`;
-  } else {
-    await sql`INSERT INTO settings (user_id, data, updated_at) VALUES (${userId}, ${sql.json(toSave)}, now())`;
+  const withChannels = isSecondary ? stripSharedCreds({ ...data, channels }) : { ...data, channels };
+  // Campi amministrativi (es. blocked): l'utente non può impostarli né cancellarli.
+  // Quelli già salvati nella riga vengono rimessi dal database nella stessa istruzione.
+  const toSave = stripAdminOnlyFields(withChannels);
+  if (data && typeof data === 'object' && 'blocked' in data) {
+    console.warn('[settings] SAVE userId:', userId, '— campo "blocked" ignorato (solo admin)');
   }
+  console.log('[settings] SAVE userId:', userId, 'channels:', channels, 'secondary:', isSecondary);
+  await sql`
+    INSERT INTO settings (user_id, data, updated_at) VALUES (${userId}, ${sql.json(toSave)}, now())
+    ON CONFLICT (user_id) DO UPDATE
+      SET data = EXCLUDED.data || ${keepAdminFieldsSql()}, updated_at = now()
+  `;
   res.json({ ok: true });
 });

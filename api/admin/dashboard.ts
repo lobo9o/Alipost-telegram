@@ -575,11 +575,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (action === 'block') {
       const rootId = String(body.rootId ?? '');
       if (!rootId) { res.status(400).json({ error: 'rootId mancante' }); return; }
-      const [row] = await sql`SELECT data FROM settings WHERE user_id = ${rootId}`;
-      if (!row) { res.status(404).json({ error: 'Utente non trovato' }); return; }
-      const cfg = typeof row.data === 'string' ? JSON.parse(row.data) : (row.data ?? {});
-      cfg.blocked = !!body.blocked;
-      await sql`UPDATE settings SET data = ${JSON.stringify(cfg)}, updated_at = NOW() WHERE user_id = ${rootId}`;
+      // Modifica atomica del solo campo blocked: un salvataggio contemporaneo dell'utente
+      // non viene sovrascritto (prima: lettura + riscrittura dell'intera riga).
+      const updated = await sql`
+        UPDATE settings SET
+          data = jsonb_set(
+            CASE
+              WHEN jsonb_typeof(data) = 'object' THEN data
+              WHEN jsonb_typeof(data) = 'string' AND left(data #>> '{}', 1) = '{' THEN (data #>> '{}')::jsonb
+              ELSE '{}'::jsonb
+            END,
+            '{blocked}', to_jsonb(${!!body.blocked}::boolean), true),
+          updated_at = NOW()
+        WHERE user_id = ${rootId}
+        RETURNING user_id
+      `;
+      if (!updated.length) { res.status(404).json({ error: 'Utente non trovato' }); return; }
       res.json({ ok: true });
       return;
     }
