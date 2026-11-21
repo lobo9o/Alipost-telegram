@@ -71,7 +71,11 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     if (!cronMode) {
       const userId = requireUserId(req, res);
       if (!userId) return;
-      // Avvia refresh in background per questo utente
+      // Avvia refresh in background per questo utente (se non ce n'è già uno in corso)
+      if (isRefreshInProgress(userId)) {
+        res.json({ ok: true, alreadyRunning: true, message: 'Aggiornamento già in corso' });
+        return;
+      }
       refreshUserCache(userId).catch(e => console.error('[deals-cache] refresh error:', e));
       res.json({ ok: true, message: 'Aggiornamento avviato in background' });
       return;
@@ -106,7 +110,36 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   res.status(405).json({ error: 'Method not allowed' });
 });
 
+// ── Un solo aggiornamento della cache alla volta per profilo ─────────────────
+// Il bot gira in un solo processo (pm2 instances: 1): una mappa in memoria basta.
+// Evita che timer ogni 4 h e pulsante "Aggiorna" (o due pressioni) cerchino insieme
+// per lo stesso profilo, raddoppiando le chiamate e i 429. Profili diversi restano in
+// parallelo come prima. Dopo 30 minuti un aggiornamento bloccato non impedisce più il successivo
+// (un aggiornamento normale dura molto meno).
+export const REFRESH_LOCK_STALE_MS = 30 * 60_000;
+const refreshInProgress = new Map<string, number>(); // profilo → istante di avvio
+
+export function isRefreshInProgress(userId: string): boolean {
+  const started = refreshInProgress.get(userId);
+  return started !== undefined && Date.now() - started < REFRESH_LOCK_STALE_MS;
+}
+
 async function refreshUserCache(userId: string): Promise<void> {
+  if (isRefreshInProgress(userId)) {
+    console.log(`[deals-cache] refresh saltato userId=${userId}: aggiornamento già in corso`);
+    return;
+  }
+  const startedAt = Date.now();
+  refreshInProgress.set(userId, startedAt);
+  try {
+    await refreshUserCacheUnlocked(userId);
+  } finally {
+    // Libera solo il proprio lock (un aggiornamento scaduto non cancella quello successivo)
+    if (refreshInProgress.get(userId) === startedAt) refreshInProgress.delete(userId);
+  }
+}
+
+async function refreshUserCacheUnlocked(userId: string): Promise<void> {
   const [settingsRow] = await sql`SELECT data FROM settings WHERE user_id = ${userId}`;
   if (!settingsRow) return;
   const cfg = (typeof settingsRow.data === 'string' ? JSON.parse(settingsRow.data) : settingsRow.data) as Record<string, any>;
