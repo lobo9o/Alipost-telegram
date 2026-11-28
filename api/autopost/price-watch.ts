@@ -5,6 +5,7 @@ import { buildMessage } from '../_buildMessage.js';
 import { checkPostPrice } from '../_priceCheck.js';
 import { generateTemplateImageServer, parseTemplateCfg, ensureReplyMarkupCol, terminataReplyMarkup } from './publish.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
+import { parsePriceText } from '../../lib/parsePrice.js';
 
 // In-memory: timestamp dell'ultimo check per ogni post (reset al riavvio)
 const lastChecked = new Map<string, number>(); // postId → ms
@@ -32,13 +33,13 @@ async function scrapeAmazonPrice(domain: string, asin: string): Promise<number |
     if (!r.ok) return null;
     const html = await r.text();
 
-    const parsePx = (s: string) => parseFloat(s.replace(/[^\d,.]/g, '').replace(',', '.')) || 0;
+    const parsePx = parsePriceText; // gestisce le migliaia (prima: "1.099,00" → 1,099)
     let price = 0;
 
     const offscreen = [...html.matchAll(/class="a-offscreen">([^<]+)</g)];
     if (offscreen[0]) price = parsePx(offscreen[0][1]);
     if (!price) {
-      const ldM = html.match(/"@type"\s*:\s*"Offer"[^}]*?"price"\s*:\s*"?([\d]+(?:[.,][\d]+)?)"?/);
+      const ldM = html.match(/"@type"\s*:\s*"Offer"[^}]*?"price"\s*:\s*"?([\d]+(?:[.,][\d]+)*)"?/);
       if (ldM) price = parsePx(ldM[1]);
     }
     if (!price) {

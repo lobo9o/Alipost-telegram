@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { parsePriceText } from '../lib/parsePrice.js';
 
 const TOKEN_ENDPOINTS: Record<string, string> = {
   '2.1': 'https://creatorsapi.auth.us-east-1.amazoncognito.com/oauth2/token',
@@ -172,12 +173,12 @@ export async function checkPostPrice(
               return { valid: false, reason: 'Prodotto non più disponibile (scrape)' };
             }
             // Estrai prezzo corrente dalla pagina e confronta con quello salvato
-            const parsePx = (s: string) => parseFloat(s.replace(/[^\d,.]/g, '').replace(',', '.')) || 0;
+            const parsePx = parsePriceText; // gestisce le migliaia (prima: "1.099,00" → 1,099)
             let scraped = 0;
             const offscreen = [...html.matchAll(/class="a-offscreen">([^<]+)</g)];
             if (offscreen[0]) scraped = parsePx(offscreen[0][1]);
             if (!scraped) {
-              const ldM = html.match(/"@type"\s*:\s*"Offer"[^}]*?"price"\s*:\s*"?([\d]+(?:[.,][\d]+)?)"?/);
+              const ldM = html.match(/"@type"\s*:\s*"Offer"[^}]*?"price"\s*:\s*"?([\d]+(?:[.,][\d]+)*)"?/);
               if (ldM) scraped = parsePx(ldM[1]);
             }
             if (!scraped) {

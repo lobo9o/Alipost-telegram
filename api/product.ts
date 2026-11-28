@@ -2,6 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { withErrorHandler, allowMethods, requireUserId } from './_utils.js';
 import sql from '../lib/db.js';
 import { upstreamDetail, redactSecrets } from '../lib/redact.js';
+import { parsePriceText } from '../lib/parsePrice.js';
 import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -123,16 +124,9 @@ async function creatorsGetItem(
   }
 }
 
+// Prezzi scritti come testo: funzione condivisa (lib/parsePrice.ts), gestisce anche 1.099 / 1.099,00 / 1,099.00
 function parsePriceStr(s: string): number {
-  const clean = s.replace(/[€£$ \s]/g, '').trim();
-  // Formato EU con separatore migliaia: 1.234,56 → 1234.56
-  if (/\d\.\d{3},\d{2}/.test(clean))
-    return parseFloat(clean.replace(/\./g, '').replace(',', '.')) || 0;
-  // Formato anglosassone con separatore migliaia: 1,234.56 → 1234.56
-  if (/\d,\d{3}\.\d{2}/.test(clean))
-    return parseFloat(clean.replace(/,/g, '')) || 0;
-  // Semplice EU senza migliaia: 29,99 → 29.99
-  return parseFloat(clean.replace(',', '.')) || 0;
+  return parsePriceText(s);
 }
 
 async function scrapeAmazonPage(asin: string, domain: string, apiPrice = 0): Promise<{
@@ -453,7 +447,7 @@ async function scrapeAliPrice(productId: string): Promise<{ price: number; origP
 
     // Fallback: cerca "US $12.99" o "€12,99" nel testo
     if (price === 0) {
-      const priceM = html.match(/(?:US \$|€|EUR\s*)([\d]+[.,][\d]{2})/i);
+      const priceM = html.match(/(?:US \$|€|EUR\s*)(\d{1,3}(?:[.,]\d{3})*[.,]\d{2})/i);
       if (priceM) price = parsePriceStr(priceM[1]);
     }
 
