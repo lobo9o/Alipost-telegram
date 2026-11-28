@@ -2,24 +2,34 @@
 // Un solo algoritmo per tutti i percorsi, al posto dei parser locali che leggevano "1.099,00" come 1,099.
 //
 // Regole (valute a 2 decimali come EUR/USD/GBP):
-//  - simboli di valuta, spazi (anche non separabili) e testo intorno vengono ignorati;
+//  - simboli di valuta e testo intorno vengono ignorati; si legge il PRIMO importo della stringa;
+//  - gli spazi NON uniscono numeri distinti ("10,99 19,99" non diventa un numero solo); solo lo spazio non
+//    separabile seguito da esattamente 3 cifre è un separatore delle migliaia ("1 099,00" → 1099);
 //  - con '.' e ',' entrambi presenti, l'ultimo dei due è il separatore decimale e l'altro le migliaia
 //    ("1.099,00" → 1099, "1,099.00" → 1099);
 //  - con un solo tipo di separatore:
 //      gruppi esatti da 3 cifre dopo ogni separatore → migliaia ("1.099" → 1099, "12.345.678" → 12345678,
 //      "1,099" → 1099); un prezzo con 3 decimali non esiste in queste valute;
 //      altrimenti è il separatore decimale ("9,99" → 9.99, "1099.00" → 1099, "0.5" → 0.5);
-//  - qualsiasi altra forma (più separatori decimali, cifre mancanti, testo non numerico) → 0.
-// Il risultato 0 significa "prezzo non leggibile", come nei parser precedenti.
+//  - restituiscono 0 ("prezzo non leggibile", come i parser precedenti): importi negativi, intervalli
+//    ("10,99 - 19,99"), separatori malformati ("1..099", ",99", "1.2.3"), testo senza numeri, valori nulli.
 export function parsePriceText(input: unknown): number {
   if (input === null || input === undefined) return 0;
   if (typeof input === 'number') return Number.isFinite(input) && input > 0 ? input : 0;
-  const raw = String(input);
-  // Isola il primo numero con separatori (cifre, '.' e ',') — es. "€ 1.099,00", "1.099,00 €", "US $12.99"
-  const m = raw.replace(/[  \s]/g, '').match(/\d[\d.,]*/);
+  // spazio non separabile (anche stretto) fra cifre e un gruppo di 3 cifre = migliaia; gli altri spazi restano
+  const raw = String(input).replace(/(\d)[  ](?=\d{3}(?!\d))/g, '$1');
+  const m = /\d[\d.,]*/.exec(raw);
   if (!m) return 0;
-  let s = m[0].replace(/[.,]+$/, ''); // "12," o "12." finali (punteggiatura) non sono decimali
-  if (!s) return 0;
+  const before = raw.slice(0, m.index);
+  // segno meno (anche "−" o "–") subito prima del numero, eventualmente dopo la valuta: importo negativo
+  if (/[-−–]\s*(?:[€$£]|EUR|USD|US\s*\$)?\s*$/i.test(before)) return 0;
+  // separatore iniziale (",99", ".5"): forma malformata
+  if (/[.,]$/.test(before)) return 0;
+  // intervallo: un secondo importo legato al primo da "-", "–", "a", "to"
+  const after = raw.slice(m.index + m[0].length);
+  if (/^\s*(?:[€$£]\s*)?(?:[-–—]|a\s|to\s)\s*(?:[€$£]|EUR|US\s*\$)?\s*\d/i.test(after)) return 0;
+  const s = m[0].replace(/[.,]$/, ''); // "12," o "12." finali (punteggiatura) non sono decimali
+  if (!s || /[.,]{2}/.test(s)) return 0;
   const lastDot = s.lastIndexOf('.');
   const lastComma = s.lastIndexOf(',');
   let num: number;

@@ -447,7 +447,7 @@ async function scrapeAliPrice(productId: string): Promise<{ price: number; origP
 
     // Fallback: cerca "US $12.99" o "€12,99" nel testo
     if (price === 0) {
-      const priceM = html.match(/(?:US \$|€|EUR\s*)(\d{1,3}(?:[.,]\d{3})*[.,]\d{2})/i);
+      const priceM = html.match(/(?:US \$|€|EUR\s*)(\d+(?:[.,]\d{3})*[.,]\d{2})/i);
       if (priceM) price = parsePriceStr(priceM[1]);
     }
 
