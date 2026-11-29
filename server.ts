@@ -124,6 +124,11 @@ async function main() {
     },
   }));
 
+  // File statici mancanti (es. un vecchio bundle dopo un deploy): 404 vero, mai index.html con 200 al posto di JS/CSS/font
+  app.use(['/static', '/fonts'], (_req: any, res: any) => {
+    res.status(404).type('text/plain').send('Not found');
+  });
+
   app.all('/api/settings', settingsHandler);
   app.all('/api/tags', tagsHandler);
   app.all('/api/tags/:id', withId(tagsHandler));
