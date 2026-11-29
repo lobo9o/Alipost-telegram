@@ -9,6 +9,7 @@ import { Api } from 'telegram';
 // Scadono dopo 24 h (pacchetto ripristinato o classificazione sbagliata) e si azzerano al riavvio.
 const SCADENZA_MS = 24 * 60 * 60 * 1000;
 const MAX_PER_ACCOUNT = 200;
+const MAX_ACCOUNT = 50;            // limite complessivo: al massimo 50 × 200 ID in memoria
 const nonValidePerAccount = new Map<string, Map<string, number>>();
 let adesso = () => Date.now();
 
@@ -21,7 +22,10 @@ function noteNonValide(account: string): Set<string> {
 }
 function ricorda(account: string, ids: string[]) {
   let m = nonValidePerAccount.get(account);
-  if (!m) { m = new Map(); nonValidePerAccount.set(account, m); }
+  if (!m) {
+    if (nonValidePerAccount.size >= MAX_ACCOUNT) nonValidePerAccount.delete(nonValidePerAccount.keys().next().value as string);
+    m = new Map(); nonValidePerAccount.set(account, m);
+  }
   for (const id of ids) if (m.size < MAX_PER_ACCOUNT || m.has(id)) m.set(id, adesso() + SCADENZA_MS);
 }
 
@@ -116,8 +120,11 @@ export async function applyCustomEmoji(opts: {
     console.warn(`[emoji-edit] DOCUMENT_INVALID: emoji non valide (${descr}) — nuovo tentativo senza di esse (${restanti} emoji animate conservate)`);
     try {
       await modifica(senza);
-      // confermato: senza quelle emoji Telegram accetta la modifica. Si memorizzano solo quelle con pacchetto inesistente.
-      if (esito.senzaPacchetto.length) ricorda(baseUserId, esito.senzaPacchetto);
+      // Si memorizza SOLO se è stata tolta UNA sola emoji e aveva il pacchetto inesistente: il successo del nuovo tentativo
+      // dimostra allora che era proprio lei. Se ne sono state tolte più d'una il successo non prova che fossero tutte rotte:
+      // nessuna viene memorizzata (al prossimo messaggio la verifica si ripete).
+      if (rotte.length === 1 && esito.senzaPacchetto.length === 1) ricorda(baseUserId, esito.senzaPacchetto);
+      else if (rotte.length > 1) console.warn(`[emoji-edit] ${rotte.length} emoji tolte insieme: nessuna memorizzata (non si può sapere quali fossero davvero rotte)`);
       console.log(`[emoji-edit] ✅ emoji animate applicate (senza ${rotte.length} non valide): chatId=${chatId} msgId=${messageId}`);
     } catch (e3: any) {
       // classificazione non confermata: non si memorizza nulla, la prossima modifica riparte da capo
@@ -128,6 +135,6 @@ export async function applyCustomEmoji(opts: {
 
 // Solo per i test
 export const _perTest = {
-  noteNonValide, azzera: () => nonValidePerAccount.clear(),
+  noteNonValide, azzera: () => nonValidePerAccount.clear(), account: () => nonValidePerAccount.size,
   orologio: (f: () => number) => { adesso = f; },
 };
