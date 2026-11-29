@@ -4,31 +4,48 @@
 import { HTMLParser } from 'telegram/extensions/html';
 import { Api } from 'telegram';
 
-// Emoji personalizzate che Telegram ha già rifiutato (pacchetto cancellato o documento non valido):
-// vengono tolte in anticipo dalle modifiche successive, così non fanno fallire tutto il messaggio.
-// Solo in memoria (si azzera al riavvio); limite di dimensione per sicurezza.
-const emojiNonValide = new Set<string>();
-const MAX_NON_VALIDE = 500;
+// Emoji personalizzate rifiutate da Telegram (pacchetto cancellato o documento non valido), per account MTProto.
+// Un ID entra qui SOLO se, tolto dal messaggio, Telegram ha accettato la modifica (classificazione confermata).
+// Scadono dopo 24 h (pacchetto ripristinato o classificazione sbagliata) e si azzerano al riavvio.
+const SCADENZA_MS = 24 * 60 * 60 * 1000;
+const MAX_PER_ACCOUNT = 200;
+const nonValidePerAccount = new Map<string, Map<string, number>>();
+let adesso = () => Date.now();
+
+function noteNonValide(account: string): Set<string> {
+  const m = nonValidePerAccount.get(account);
+  const ora = adesso(); const out = new Set<string>();
+  if (!m) return out;
+  for (const [id, scade] of m) { if (scade > ora) out.add(id); else m.delete(id); }
+  return out;
+}
+function ricorda(account: string, ids: string[]) {
+  let m = nonValidePerAccount.get(account);
+  if (!m) { m = new Map(); nonValidePerAccount.set(account, m); }
+  for (const id of ids) if (m.size < MAX_PER_ACCOUNT || m.has(id)) m.set(id, adesso() + SCADENZA_MS);
+}
 
 type Entita = any;
 const isCustom = (e: Entita) => e?.className === 'MessageEntityCustomEmoji';
 const idDi = (e: Entita) => String(e.documentId);
 
-// Chiede a Telegram i documenti delle emoji del messaggio e restituisce gli ID non utilizzabili:
-// documento assente, oppure emoji il cui pacchetto non esiste più (stickerset vuoto).
-async function trovaNonValide(client: any, ids: string[]): Promise<string[]> {
-  if (!ids.length) return [];
-  const docs: any[] = await client.invoke(new Api.messages.GetCustomEmojiDocuments({
-    documentId: ids.map(id => BigInt(id) as any),
-  }));
-  const validi = new Set<string>();
-  for (const d of docs ?? []) {
-    if (!d || d.className !== 'Document') continue;
+// Chiede a Telegram i documenti delle emoji del messaggio. Restituisce:
+//  - senzaPacchetto: documento restituito ma pacchetto inesistente (stickerset vuoto) → prova positiva, si memorizza;
+//  - mancanti: documento non restituito → tolta solo da questo messaggio (può essere un problema temporaneo), non si memorizza.
+// Se Telegram non restituisce NESSUN documento la risposta è considerata inaffidabile (null).
+async function trovaNonValide(client: any, ids: string[]): Promise<{ senzaPacchetto: string[]; mancanti: string[] } | null> {
+  if (!ids.length) return { senzaPacchetto: [], mancanti: [] };
+  const docs: any[] = await client.invoke(new Api.messages.GetCustomEmojiDocuments({ documentId: ids as any }));
+  const ricevuti = (docs ?? []).filter(d => d?.className === 'Document');
+  if (!ricevuti.length) return null;
+  const visti = new Set<string>(), senzaPacchetto: string[] = [];
+  for (const d of ricevuti) {
+    const id = String(d.id); visti.add(id);
     const attr = (d.attributes ?? []).find((a: any) => a?.className === 'DocumentAttributeCustomEmoji');
     const set = attr?.stickerset;
-    if (attr && set && set.className !== 'InputStickerSetEmpty') validi.add(String(d.id));
+    if (!attr || !set || set.className === 'InputStickerSetEmpty') senzaPacchetto.push(id);
   }
-  return ids.filter(id => !validi.has(id));
+  return { senzaPacchetto, mancanti: ids.filter(id => !visti.has(id)) };
 }
 
 export async function applyCustomEmoji(opts: {
@@ -54,8 +71,9 @@ export async function applyCustomEmoji(opts: {
   }
 
   const [parsedText, tutte] = HTMLParser.parse(htmlText);
-  // Le emoji già note come non valide restano come emoji normali (il testo non cambia, solo l'animazione)
-  let formattingEntities = tutte.filter((e: Entita) => !(isCustom(e) && emojiNonValide.has(idDi(e))));
+  // Le emoji già confermate come non valide restano emoji normali: testo, link e altre formattazioni invariati
+  const note = noteNonValide(baseUserId);
+  const formattingEntities = tutte.filter((e: Entita) => !(isCustom(e) && note.has(idDi(e))));
   const tolteSubito = tutte.length - formattingEntities.length;
   const preview = htmlText.slice(0, 120).replace(/\n/g, '↵');
   console.log(`[emoji-edit] editMessage chatId=${chatId} msgId=${messageId} htmlLen=${htmlText.length} entities=${formattingEntities.length}${tolteSubito ? ` (tolte ${tolteSubito} emoji non valide note)` : ''} preview="${preview}"`);
@@ -63,6 +81,7 @@ export async function applyCustomEmoji(opts: {
   try {
     await modifica(formattingEntities);
     console.log(`[emoji-edit] ✅ emoji animate applicate: chatId=${chatId} msgId=${messageId}`);
+    return;
   } catch (e: any) {
     const msg = String(e?.message ?? e);
     if (!/DOCUMENT_INVALID/.test(msg)) {
@@ -70,33 +89,45 @@ export async function applyCustomEmoji(opts: {
       return;
     }
     // Un solo tentativo aggiuntivo: individua le emoji non valide e riprova senza di esse, conservando le altre
-    let nonValide: string[];
+    let esito: { senzaPacchetto: string[]; mancanti: string[] } | null;
     try {
-      nonValide = await trovaNonValide(client, [...new Set<string>(formattingEntities.filter(isCustom).map(idDi))]);
+      esito = await trovaNonValide(client, [...new Set<string>(formattingEntities.filter(isCustom).map(idDi))]);
     } catch (e2: any) {
       console.warn(`[emoji-edit] errore edit (non bloccante): ${msg} — verifica delle emoji non riuscita (${String(e2?.message ?? e2)}), nessun nuovo tentativo`);
       return;
     }
-    if (!nonValide.length) {
+    if (esito === null) {
+      console.warn(`[emoji-edit] errore edit (non bloccante): ${msg} — Telegram non ha restituito i documenti delle emoji, nessun nuovo tentativo`);
+      return;
+    }
+    const rotte = [...esito.senzaPacchetto, ...esito.mancanti];
+    if (!rotte.length) {
       console.warn(`[emoji-edit] errore edit (non bloccante): ${msg} — nessuna emoji non valida individuata, nessun nuovo tentativo`);
       return;
     }
-    for (const id of nonValide) if (emojiNonValide.size < MAX_NON_VALIDE) emojiNonValide.add(id);
-    formattingEntities = formattingEntities.filter((x: Entita) => !(isCustom(x) && nonValide.includes(idDi(x))));
-    const restanti = formattingEntities.filter(isCustom).length;
+    const senza = formattingEntities.filter((x: Entita) => !(isCustom(x) && rotte.includes(idDi(x))));
+    const restanti = senza.filter(isCustom).length;
+    const descr = `senza pacchetto ${esito.senzaPacchetto.join(',') || '-'}, non restituite ${esito.mancanti.join(',') || '-'}`;
     if (!restanti) {
-      console.warn(`[emoji-edit] DOCUMENT_INVALID: emoji non valide ${nonValide.join(',')} — nessun'altra emoji animata nel messaggio, nessun nuovo tentativo (il post resta con le emoji normali)`);
+      // nessun'altra emoji animata: un nuovo tentativo lascerebbe il testo identico (Telegram risponderebbe MESSAGE_NOT_MODIFIED)
+      console.warn(`[emoji-edit] DOCUMENT_INVALID: emoji non valide (${descr}) — nessun'altra emoji animata nel messaggio, nessun nuovo tentativo (il post resta con le emoji normali)`);
       return;
     }
-    console.warn(`[emoji-edit] DOCUMENT_INVALID: emoji non valide ${nonValide.join(',')} — nuovo tentativo senza di esse (${restanti} emoji animate conservate)`);
+    console.warn(`[emoji-edit] DOCUMENT_INVALID: emoji non valide (${descr}) — nuovo tentativo senza di esse (${restanti} emoji animate conservate)`);
     try {
-      await modifica(formattingEntities);
-      console.log(`[emoji-edit] ✅ emoji animate applicate (senza ${nonValide.length} non valide): chatId=${chatId} msgId=${messageId}`);
+      await modifica(senza);
+      // confermato: senza quelle emoji Telegram accetta la modifica. Si memorizzano solo quelle con pacchetto inesistente.
+      if (esito.senzaPacchetto.length) ricorda(baseUserId, esito.senzaPacchetto);
+      console.log(`[emoji-edit] ✅ emoji animate applicate (senza ${rotte.length} non valide): chatId=${chatId} msgId=${messageId}`);
     } catch (e3: any) {
+      // classificazione non confermata: non si memorizza nulla, la prossima modifica riparte da capo
       console.warn(`[emoji-edit] errore edit dopo il nuovo tentativo (non bloccante): ${String(e3?.message ?? e3)}`);
     }
   }
 }
 
 // Solo per i test
-export const _emojiNonValidePerTest = emojiNonValide;
+export const _perTest = {
+  noteNonValide, azzera: () => nonValidePerAccount.clear(),
+  orologio: (f: () => number) => { adesso = f; },
+};
