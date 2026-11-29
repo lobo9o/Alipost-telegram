@@ -42,9 +42,29 @@ type Cred = { credentialId: string; credentialSecret: string; version: string };
 type Entry = { cred: Cred; fp: string; token: string; expiresAt: number };
 
 const cache = new Map<string, Entry>();
+/** Voci scadute da più di 1 h rimosse (es. credenziali ruotate); al massimo MAX_VOCI credenziali in memoria. */
+export const MAX_VOCI = 100;
+let ultimaPulizia = 0;
+function pulisci(): void {
+  const ora = Date.now();
+  if (ora - ultimaPulizia < 60_000 && cache.size <= MAX_VOCI) return;
+  ultimaPulizia = ora;
+  for (const [k, e] of cache) if (e.expiresAt < ora - 3_600_000) cache.delete(k);
+  for (const [t, scade] of scadenzaToken) if (scade < ora - 3_600_000 || !cache.has(tokenOwner.get(t) ?? '')) { scadenzaToken.delete(t); tokenOwner.delete(t); }
+  if (cache.size > MAX_VOCI) {
+    const ordinate = [...cache.entries()].sort((x, y) => x[1].expiresAt - y[1].expiresAt);
+    for (const [k] of ordinate.slice(0, cache.size - MAX_VOCI)) cache.delete(k);
+    for (const [t] of scadenzaToken) if (!cache.has(tokenOwner.get(t) ?? '')) { scadenzaToken.delete(t); tokenOwner.delete(t); }
+  }
+}
+/** Solo per i test: numero di credenziali e token in memoria. */
+export function _dimensioniCache() { return { voci: cache.size, token: tokenOwner.size, inCorso: inflight.size }; }
 const inflight = new Map<string, Promise<Entry>>();
-/** token → chiave credenziale: permette a creatorsFetch di rinnovare token passati come stringa. */
+/** token → chiave credenziale: permette a creatorsFetch di rinnovare token passati come stringa. Dopo un rinnovo il token
+ *  vecchio resta associato alla credenziale (una richiesta partita prima del rinnovo usa così il token nuovo); le associazioni
+ *  vecchie vengono rimosse dalla pulizia quando la loro scadenza è passata da più di 1 h. */
 const tokenOwner = new Map<string, string>();
+const scadenzaToken = new Map<string, number>();
 
 // ── Contatori (solo numeri, per impronta credenziale) ────────────────────────
 type OpStats = { ok: number; throttled: number; unauthorized: number; errors: number; retries: number };
@@ -114,12 +134,16 @@ async function requestToken(c: Cred): Promise<{ token: string; ttlS: number }> {
   return { token: data.access_token, ttlS: Number(data.expires_in) > 0 ? Number(data.expires_in) : DEFAULT_TTL_S };
 }
 
-async function entryFor(c: Cred, opts: { forceRefresh?: boolean } = {}): Promise<Entry> {
+async function entryFor(c: Cred, opts: { forceRefresh?: boolean; rifiutato?: string } = {}): Promise<Entry> {
   const key = keyOf(c);
   const fp = fingerprint(c.credentialId);
   const s = statsFor(fp);
+  pulisci();
   const cur = cache.get(key);
-  if (!opts.forceRefresh && cur && cur.expiresAt - Date.now() > REFRESH_MARGIN_MS) {
+  // Dopo un 401 si rinnova solo se in cache c'è ancora il token rifiutato: se un'altra richiesta l'ha già rinnovato,
+  // si usa quello nuovo (più 401 contemporanei → un solo rinnovo)
+  const forza = !!opts.forceRefresh && (!opts.rifiutato || cur?.token === opts.rifiutato);
+  if (!forza && cur && cur.expiresAt - Date.now() > REFRESH_MARGIN_MS) {
     s.tokenCacheHits++;
     return cur;
   }
@@ -132,9 +156,10 @@ async function entryFor(c: Cred, opts: { forceRefresh?: boolean } = {}): Promise
     try {
       const { token, ttlS } = await requestToken(c);
       const entry: Entry = { cred: c, fp, token, expiresAt: Date.now() + ttlS * 1000 };
-      if (cur) tokenOwner.delete(cur.token);
       cache.set(key, entry);
       tokenOwner.set(token, key);
+      scadenzaToken.set(token, entry.expiresAt);
+      if (cache.size > MAX_VOCI) pulisci();
       return entry;
     } catch (e) {
       s.tokenErrors++;
@@ -155,9 +180,8 @@ export async function getCreatorsToken(credentialId: string, credentialSecret: s
 /** Scarta il token in cache di questa credenziale (il prossimo uso ne chiederà uno nuovo). */
 export function invalidateCreatorsToken(credentialId: string, credentialSecret: string, version: string): void {
   const key = keyOf({ credentialId, credentialSecret, version });
-  const cur = cache.get(key);
-  if (cur) tokenOwner.delete(cur.token);
   cache.delete(key);
+  for (const [t, k] of tokenOwner) if (k === key) { tokenOwner.delete(t); scadenzaToken.delete(t); }
 }
 
 /**
@@ -198,7 +222,7 @@ export async function creatorsFetch(
   if (res.status === 401 && entry) {
     opFor(fp, op).unauthorized++;
     statsFor(fp).authRefreshes++;
-    const fresh = await entryFor(entry.cred, { forceRefresh: true }).catch(() => null);
+    const fresh = await entryFor(entry.cred, { forceRefresh: true, rifiutato: entry.token }).catch(() => null);
     if (fresh) {
       try { res = await send(fresh.token); } catch (e) { opFor(fp, op).errors++; throw e; }
     }
