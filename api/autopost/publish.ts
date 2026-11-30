@@ -1,5 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { conCanaleConfigurato, filtroPostConfigurati, profiloConfigurato } from '../../lib/canaliConfigurati.js';
+import { conCanaleConfigurato, filtroPostConfigurati, statoProfilo, iniziaInvio } from '../../lib/canaliConfigurati.js';
 import sql from '../../lib/db.js';
 import { redactSecrets } from '../../lib/redact.js';
 import { withErrorHandler, isAuthorizedJob } from '../_utils.js';
@@ -1328,11 +1328,19 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       isMulti = Array.isArray(postsArr) && postsArr.length > 1;
 
       // Canale di destinazione eliminato dal pannello: la bozza non va pubblicata né controllata (nessuna chiamata Amazon)
-      if (candidate.dest_channel && !(await profiloConfigurato(sql, userId, String(candidate.dest_channel)).catch(() => true))) {
-        console.log(`[autopost] bozza scartata: canale ${candidate.dest_channel} non più configurato per ${userId}`);
-        await sql`DELETE FROM autopost_queue WHERE id = ${candidate.id} AND status = 'draft'`.catch(() => {});
-        triedIds.push(candidate.id as string);
-        continue;
+      if (candidate.dest_channel) {
+        const statoDest = await statoProfilo(sql, userId, String(candidate.dest_channel));
+        if (statoDest === 'rimosso') {
+          console.log(`[autopost] bozza scartata: canale ${candidate.dest_channel} non più configurato per ${userId}`);
+          await sql`DELETE FROM autopost_queue WHERE id = ${candidate.id} AND status = 'draft'`.catch(() => {});
+          triedIds.push(candidate.id as string);
+          continue;
+        }
+        if (statoDest === 'sconosciuto') {   // database non raggiungibile: bozza conservata, riprovata al prossimo ciclo
+          skipped.push(`${userId}: verifica canale non riuscita, bozza rimandata`);
+          triedIds.push(candidate.id as string);
+          continue;
+        }
       }
 
       // Salta se il post è già stato terminato manualmente
@@ -2100,6 +2108,19 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       // disable_notification: incluso SOLO quando true — omesso = Telegram notifica per default
       console.log(`[autopost] disable_notification: ${disableNotification} (sil=${silenzioso} disc=${post.discountPercent} threshold=${notifThreshold})`);
 
+      // Ultimo controllo del canale PRIMA dell'invio (effetto esterno). L'invio resta registrato fino alla registrazione nel
+      // database: un'eliminazione dal pannello lo attende invece di lasciare dati orfani. Nessuna transazione aperta durante la rete.
+      var invioAperto: { fine(): void } | null = null;   // var: visibile anche nel catch
+      if (!channelOverride) {
+        const inv = await iniziaInvio(sql, userId, destCh ?? null);
+        if (inv === 'rimosso') {
+          await sql`DELETE FROM autopost_queue WHERE id = ${queueItem.id}`.catch(() => {});
+          throw new Error(`canale ${destCh ?? channel} eliminato: invio annullato, bozza rimossa`);
+        }
+        if (inv === 'sconosciuto') throw new Error(`verifica del canale ${destCh ?? channel} non riuscita: invio rimandato (bozza conservata)`);
+        invioAperto = inv;
+      }
+
       let tgRes: Response;
       if (hasGeneratedImage) {
         const base64Data = String(post.generatedImage).replace(/^data:image\/\w+;base64,/, '');
@@ -2204,6 +2225,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
           reply_markup = COALESCE(EXCLUDED.reply_markup, published_posts.reply_markup)
       `).catch((e: any) => { console.error('[autopost] published_posts insert error:', e?.message); return undefined; });
       if (registrato === null) console.warn(`[autopost] ${userId}: canale ${destCh ?? '(principale)'} eliminato durante la pubblicazione — messaggio non registrato (nessun controllo prezzi)`);
+      invioAperto?.fine();
 
       // Mantieni solo gli ultimi 100 post per canale
       sql`
@@ -2235,7 +2257,10 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       const msg = e instanceof Error ? e.message : String(e);
       errors.push(`${userId}: ${msg}`);
       console.error(`[autopost] errore userId=${userId}:`, msg);
-      // Ripristina a draft per il prossimo ciclo
+      // eslint-disable-next-line @typescript-eslint/ban-ts-comment
+      // @ts-ignore — var dichiarata nel try: può non essere ancora assegnata
+      if (typeof invioAperto !== 'undefined' && invioAperto) invioAperto.fine();
+      // Ripristina a draft per il prossimo ciclo (una bozza rimossa perché il canale è stato eliminato resta rimossa: 0 righe)
       await sql`UPDATE autopost_queue SET status = 'draft' WHERE id = ${queueItem.id}`.catch(() => {});
     }
 

@@ -1,4 +1,5 @@
 import sql from '../../lib/db.js';
+import { filtroPostConfiguratiTutti } from '../../lib/canaliConfigurati.js';
 import { isAuthorizedJob } from '../_utils.js';
 import { generateTerminataImageServer } from '../_imageServer.js';
 import { buildMessage } from '../_buildMessage.js';
@@ -302,6 +303,7 @@ export async function runPriceWatchCheck() {
     FROM published_posts
     WHERE NOT COALESCE(terminata, false)
       AND ${soloNonAdattivi}
+      AND ${filtroPostConfiguratiTutti(sql)}
       AND COALESCE(is_multi, false) = false
       AND platform = 'amazon'
       AND published_at >= now() - interval '24 hours'

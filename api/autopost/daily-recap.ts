@@ -1,4 +1,5 @@
 import sql from '../../lib/db.js';
+import { conCanaleConfigurato } from '../../lib/canaliConfigurati.js';
 import { isAuthorizedJob, requireUserId } from '../_utils.js';
 import { internalHeaders } from '../../lib/internalAuth.js';
 
@@ -110,14 +111,15 @@ async function publishRecap(userId: string, title: string, serverPort: number) {
 
   const queueId = crypto.randomUUID();
 
-  await sql`
+  const accodato = await conCanaleConfigurato(sql, userId, destChannel, tx => tx`
     INSERT INTO autopost_queue (id, user_id, posts, status, auto, immediate, dest_channel, caption_prefix)
     VALUES (
       ${queueId}, ${userId}, ${JSON.stringify(recapPosts)},
       'draft', true, true,
       ${destChannel}, ${title}
     )
-  `;
+  `);
+  if (accodato === null) { console.log(`[daily-recap] ${userId}: canale ${destChannel} non più configurato, riepilogo annullato`); return; }
 
   // Forza pubblicazione immediata
   await fetch(`http://localhost:${serverPort}/api/autopost/publish`, {

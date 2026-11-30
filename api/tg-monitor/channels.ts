@@ -77,7 +77,10 @@ export default withErrorHandler(async (req, res) => {
     if (userId !== baseUserId) {
       const [baseCfg] = await sql<{ data: unknown }[]>`SELECT data FROM settings WHERE user_id = ${baseUserId}`.catch(() => []);
       const baseData = baseCfg?.data as Record<string, any> ?? {};
-      await sql`INSERT INTO settings (user_id, data) VALUES (${userId}, ${sql.json({ attivo: baseData.attivo ?? true })}) ON CONFLICT (user_id) DO NOTHING`.catch(() => {});
+      await sql.begin(async (tx: any) => {
+        await tx`SELECT pg_advisory_xact_lock_shared(hashtext(${'postdealbot:canali:' + baseUserId}))`;
+        await tx`INSERT INTO settings (user_id, data) VALUES (${userId}, ${tx.json({ attivo: baseData.attivo ?? true })}) ON CONFLICT (user_id) DO NOTHING`;
+      }).catch(() => {});
     }
 
     const { reloadUser } = await import('./worker.js');

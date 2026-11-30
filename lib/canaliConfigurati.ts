@@ -65,6 +65,55 @@ export async function profiloConfigurato(db: Db, userId: string, destChannel?: s
 
 const chiaveLock = (root: string) => `postdealbot:canali:${root}`;
 
+// ── Tre stati: configurato · rimosso · non verificabile (errore del database). Mai "esiste" per difetto. ──
+export type StatoCanale = 'configurato' | 'rimosso' | 'sconosciuto';
+export async function statoProfilo(db: Db, userId: string, destChannel?: string | null): Promise<StatoCanale> {
+  if (!protezioneAttiva()) return 'configurato';
+  try { return (await canaleConfigurato(db, radiceDi(userId), destChannel ?? canaleDi(userId))) ? 'configurato' : 'rimosso'; }
+  catch (e: any) { console.warn(`[canali] verifica non riuscita per ${userId}${destChannel ? ' → ' + destChannel : ''}: ${e?.message ?? e}`); return 'sconosciuto'; }
+}
+
+// ── Effetti esterni (invii Telegram) in corso, per processo ──
+// Un invio si registra PRIMA di controllare il canale; l'eliminazione segna il canale come "in eliminazione" e attende la
+// fine degli invii già registrati (nessuna transazione aperta durante le richieste di rete). Dopo il segno, nuovi invii
+// verso quel canale sono rifiutati. Vale per il singolo processo del bot (il Monitor e il pannello girano nello stesso);
+// il database resta protetto comunque dal lock consultivo.
+const chiaveInvio = (root: string, ch: string | null) => `${root}|${ch ?? ''}`;
+const inviiInCorso = new Map<string, number>();
+const inEliminazione = new Map<string, number>();   // chiave → numero di eliminazioni in corso (radice intera: ch = '*')
+const attese: (() => void)[] = [];
+const segnala = () => { for (const f of attese.splice(0)) f(); };
+const bloccato = (root: string, ch: string | null) => inEliminazione.has(chiaveInvio(root, ch)) || inEliminazione.has(chiaveInvio(root, '*'));
+
+export interface Invio { fine(): void }
+/** Registra un effetto esterno verso il canale. null = non eseguire (rimosso o in eliminazione); 'sconosciuto' = riprovare più tardi. */
+export async function iniziaInvio(db: Db, userId: string, destChannel: string | null | undefined): Promise<Invio | 'rimosso' | 'sconosciuto'> {
+  const root = radiceDi(userId), ch = destChannel ?? canaleDi(userId);
+  if (bloccato(root, ch)) return 'rimosso';
+  const k = chiaveInvio(root, ch);
+  inviiInCorso.set(k, (inviiInCorso.get(k) ?? 0) + 1);
+  let chiuso = false;
+  const invio: Invio = { fine() { if (chiuso) return; chiuso = true; clearTimeout(scadenza); const n = (inviiInCorso.get(k) ?? 1) - 1; if (n <= 0) inviiInCorso.delete(k); else inviiInCorso.set(k, n); segnala(); } };
+  // sicurezza: un invio dimenticato aperto (eccezione a metà) si chiude da solo dopo 2 minuti
+  const scadenza = setTimeout(() => invio.fine(), 120_000); (scadenza as any).unref?.();
+  const st = await statoProfilo(db, userId, destChannel);
+  if (st !== 'configurato' || bloccato(root, ch)) { invio.fine(); return st === 'sconosciuto' ? 'sconosciuto' : 'rimosso'; }
+  return invio;
+}
+/** Blocca nuovi invii verso il canale (o verso tutti i canali dell'utente con channel = '*') e attende quelli in corso. */
+export async function preparaEliminazione(root: string, channel: string, maxAttesaMs = 60_000): Promise<{ libera(): void; inviiAttesi: number; scaduta: boolean }> {
+  const k = chiaveInvio(root, channel);
+  inEliminazione.set(k, (inEliminazione.get(k) ?? 0) + 1);
+  const coinvolti = () => [...inviiInCorso.entries()].filter(([x]) => channel === '*' ? x.startsWith(root + '|') : x === k).reduce((a, [, n]) => a + n, 0);
+  const iniziali = coinvolti(); const fine = Date.now() + maxAttesaMs; let scaduta = false;
+  while (coinvolti() > 0) {
+    if (Date.now() >= fine) { scaduta = true; break; }
+    await new Promise<void>(r => { const f = () => { clearTimeout(t); r(); }; const t = setTimeout(() => { const i = attese.indexOf(f); if (i >= 0) attese.splice(i, 1); r(); }, 250); attese.push(f); });
+  }
+  return { inviiAttesi: iniziali, scaduta, libera() { const n = (inEliminazione.get(k) ?? 1) - 1; if (n <= 0) inEliminazione.delete(k); else inEliminazione.set(k, n); } };
+}
+export function _statoInvii() { return { inCorso: inviiInCorso.size, inEliminazione: inEliminazione.size, attese: attese.length }; }
+
 /**
  * Esegue fn in una transazione con lock condiviso, solo se il canale è ancora configurato.
  * Restituisce null (senza eseguire fn) se il canale è stato eliminato.
@@ -90,6 +139,16 @@ export function filtroPostConfigurati(sql: Db, baseUserId: string) {
     published_posts.user_id = ${baseUserId}
     OR EXISTS (SELECT 1 FROM settings s WHERE s.user_id = published_posts.user_id)
     OR EXISTS (SELECT 1 FROM settings s WHERE s.user_id = ${baseUserId} || ':' || published_posts.chat_id::text)
+  )`;
+}
+
+/** Come filtroPostConfigurati ma per query su tutti gli utenti (price-watch): profilo esistente o canale reale configurato. */
+export function filtroPostConfiguratiTutti(sql: Db, alias = 'published_posts') {
+  if (!protezioneAttiva()) return sql`TRUE`;
+  const t = sql(alias);
+  return sql`(
+    EXISTS (SELECT 1 FROM settings s WHERE s.user_id = ${t}.user_id)
+    OR EXISTS (SELECT 1 FROM settings s WHERE s.user_id = split_part(${t}.user_id, ':', 1) || ':' || ${t}.chat_id::text)
   )`;
 }
 

@@ -1,4 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { preparaEliminazione } from '../../lib/canaliConfigurati.js';
 import sql from '../../lib/db.js';
 import { withErrorHandler, allowMethods, requireUserId, isInternalRequest } from '../_utils.js';
 import { stripAdminOnlyFields, keepAdminFieldsSql } from '../../lib/adminFields.js';
@@ -162,13 +163,28 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     }
   }
   console.log('[settings] SAVE userId:', userId, 'channels:', channels, 'secondary:', isSecondary);
-  const scritte = await sql`
-    INSERT INTO settings (user_id, data, updated_at) VALUES (${userId}, ${sql.json(toSave)}, now())
-    ON CONFLICT (user_id) DO UPDATE
-      SET data = EXCLUDED.data || ${keepAdminFieldsSql()}, updated_at = now()
-      ${versione ? sql`WHERE settings.updated_at IS NULL OR date_trunc('milliseconds', settings.updated_at) <= ${versione}::timestamptz` : sql``}
-    RETURNING updated_at
-  `;
+  // Canali tolti dall'elenco: nessun nuovo invio verso di loro e attesa di quelli già partiti (i dati restano: OFF/rimozione
+  // dall'elenco non cancella nulla; la cancellazione definitiva è il cestino del pannello). Lock condiviso: un salvataggio non si
+  // intreccia con un'eliminazione in corso (e la riaggiunta di un canale appena eliminato avviene dopo, su dati puliti).
+  const [prima] = await sql`SELECT data FROM settings WHERE user_id = ${userId}`.catch(() => [] as any[]);
+  const lettoPrima = leggiImpostazioni(prima?.data);
+  const vecchi: string[] = lettoPrima.ok && Array.isArray(lettoPrima.data.channels) ? lettoPrima.data.channels.map(String) : [];
+  const tolti = vecchi.filter(c => !channels.includes(c));
+  const preparazioni = [] as { libera(): void }[];
+  for (const c of tolti) preparazioni.push(await preparaEliminazione(userId.split(':')[0], c, 15_000));
+  let scritte: any[] = [];
+  try {
+    await sql.begin(async (tx: any) => {
+      await tx`SELECT pg_advisory_xact_lock_shared(hashtext(${'postdealbot:canali:' + userId.split(':')[0]}))`;
+      scritte = await tx`
+        INSERT INTO settings (user_id, data, updated_at) VALUES (${userId}, ${tx.json(toSave)}, now())
+        ON CONFLICT (user_id) DO UPDATE
+          SET data = EXCLUDED.data || ${keepAdminFieldsSql()}, updated_at = now()
+          ${versione ? tx`WHERE settings.updated_at IS NULL OR date_trunc('milliseconds', settings.updated_at) <= ${versione}::timestamptz` : tx``}
+        RETURNING updated_at
+      `;
+    });
+  } finally { for (const p of preparazioni) p.libera(); }
   if (!scritte.length) {
     console.warn('[settings] SAVE userId:', userId, '— rifiutato: impostazioni modificate nel frattempo (versione', versione, ')');
     res.status(409).json({ error: 'Le impostazioni sono state modificate da un altro dispositivo o dall\'amministratore. Ricarica la pagina. Nessun dato è stato modificato.' });

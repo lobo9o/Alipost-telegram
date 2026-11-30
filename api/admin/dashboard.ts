@@ -1,7 +1,7 @@
 import { safeEqual } from '../_utils.js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
-import { eliminaCanale } from '../../lib/canaliConfigurati.js';
+import { eliminaCanale, preparaEliminazione } from '../../lib/canaliConfigurati.js';
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 
@@ -631,11 +631,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (action === 'delete_user') {
       const rootId = String(body.rootId ?? '');
       if (!rootId) { res.status(400).json({ error: 'rootId mancante' }); return; }
-      await Promise.all([
-        sql`DELETE FROM settings WHERE user_id = ${rootId} OR user_id LIKE ${rootId + ':%'}`,
-        sql`DELETE FROM published_posts WHERE user_id = ${rootId} OR user_id LIKE ${rootId + ':%'}`,
-        sql`DELETE FROM autopost_queue WHERE user_id = ${rootId} OR user_id LIKE ${rootId + ':%'}`.catch(() => {}),
-      ]);
+      // Stesse garanzie del cestino: stop ai nuovi invii dell'utente, attesa di quelli in corso, una transazione con lock esclusivo
+      const prep = await preparaEliminazione(rootId, '*');
+      try {
+        await sql.begin(async (tx: any) => {
+          await tx`SELECT pg_advisory_xact_lock(hashtext(${'postdealbot:canali:' + rootId}))`;
+          await tx`DELETE FROM settings WHERE user_id = ${rootId} OR user_id LIKE ${rootId + ':%'}`;
+          await tx`DELETE FROM published_posts WHERE user_id = ${rootId} OR user_id LIKE ${rootId + ':%'}`;
+          await tx`DELETE FROM autopost_queue WHERE user_id = ${rootId} OR user_id LIKE ${rootId + ':%'}`;
+          await tx`DELETE FROM tg_monitor_channels WHERE user_id = ${rootId} OR user_id LIKE ${rootId + ':%'}`;
+        });
+      } finally { prep.libera(); }
+      try { const { reloadUser } = await import('../tg-monitor/worker.js'); reloadUser(rootId); } catch {}
       res.json({ ok: true });
       return;
     }
@@ -647,7 +654,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       if (!profileId || !channelId) { res.status(400).json({ error: 'profileId/channelId mancanti' }); return; }
       // conferma esplicita: l'ID del canale riscritto dall'amministratore
       if (String(body.conferma ?? '') !== channelId) { res.status(400).json({ error: 'Conferma mancante: riscrivi l\'ID del canale' }); return; }
-      const esito = await eliminaCanale(sql, profileId, channelId);
+      // 1) blocca nuovi invii verso il canale e attende quelli già partiti (max 60 s); 2) eliminazione nel database
+      const prep = await preparaEliminazione(profileId.split(':')[0], channelId);
+      let esito;
+      try { esito = await eliminaCanale(sql, profileId, channelId); } finally { prep.libera(); }
+      if (prep.scaduta) console.warn(`[admin] eliminazione ${channelId}: un invio non si è concluso entro 60 s (procedo; la registrazione verrà rifiutata)`);
       if (!esito.trovato) { res.status(404).json({ error: 'Profilo non trovato' }); return; }
       console.log(`[admin] canale ${channelId} eliminato da ${profileId}: ${esito.condiviso ? 'ancora configurato altrove, dati conservati' : JSON.stringify(esito.righe)}`);
       // il Monitor smette subito di ascoltare per quel canale (le richieste già partite si fermano al controllo del canale)

@@ -3,7 +3,7 @@ import sql from '../../lib/db.js';
 import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
 import { withErrorHandler, allowMethods, requireUserId, isAuthorizedJob, isInternalRequest } from '../_utils.js';
 import { provaBloccare, sblocca, chiaveMessaggio } from '../../lib/bloccoMessaggi.js';
-import { conCanaleConfigurato } from '../../lib/canaliConfigurati.js';
+import { conCanaleConfigurato, filtroPostConfiguratiTutti } from '../../lib/canaliConfigurati.js';
 import { buildMessage } from '../_buildMessage.js';
 import { keyboardForPublishedId } from '../autopost/publish.js';
 import { resolveAmazonCreds } from '../../lib/amazonCreds.js';
@@ -137,6 +137,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       LEFT JOIN settings s ON s.user_id = p.user_id
       LEFT JOIN layouts l ON l.id = p.layout_id
       WHERE p.published_at::date = CURRENT_DATE
+        AND ${filtroPostConfiguratiTutti(sql, 'p')}
         AND p.platform = 'amazon'
         AND p.product_id <> ''
         AND p.terminata = false

@@ -1,5 +1,5 @@
 import sql from '../../lib/db.js';
-import { profiloConfigurato } from '../../lib/canaliConfigurati.js';
+import { statoProfilo } from '../../lib/canaliConfigurati.js';
 import { internalHeaders } from '../../lib/internalAuth.js';
 import { TelegramClient, Api } from 'telegram';
 import { StringSession } from 'telegram/sessions/index.js';
@@ -777,6 +777,9 @@ const RIPROVE_PARZIALI = (process.env.MONITOR_RIPROVE_PARZIALI ?? '20000,40000')
 /** 'pubblica' (predefinito = comportamento attuale) oppure 'rinuncia' (alternativa disattivata, in attesa di decisione). */
 const MULTI_INCOMPLETO = process.env.MONITOR_MULTI_INCOMPLETO === 'rinuncia' ? 'rinuncia' : 'pubblica';
 
+// Messaggi rimandati perché il database non permetteva di verificare il canale (chiave → tentativi). Massimo 500 voci.
+const rinviiVerifica = new Map<string, number>();
+
 async function processMessage(userId: string, urls: string[], autoPublish = false, messageText = '', destChannel: string | null = null, forceErrore = false, platformFilter = 'all', tentativo = 0) {
   // ── Dedup URL-level ATOMICO (prima di qualsiasi await) ────────────────────
   // Node.js è single-thread: nessun await → nessuna race condition tra push+poll.
@@ -812,10 +815,23 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
 
   // Canale di destinazione eliminato (non più nel pannello): nessuna chiamata Amazon/AliExpress, nessuna bozza.
   // In caso di errore del database si prosegue come prima (l'inserimento in coda ricontrolla comunque).
-  if (!(await profiloConfigurato(sql, userId, destChannel).catch(() => true))) {
-    console.log(`[tg-monitor] ${profileId} — canale non più configurato: messaggio ignorato`);
+  const statoDest = await statoProfilo(sql, userId, destChannel);
+  if (statoDest === 'rimosso') {
+    console.log(`[tg-monitor] ${profileId} — canale non più configurato: messaggio ignorato (nessuna chiamata Amazon/AliExpress)`);
     return;
   }
+  if (statoDest === 'sconosciuto') {
+    // database non raggiungibile: nessuna chiamata esterna ora; il messaggio viene ripreso più tardi (max 5 volte in ~15 min)
+    const n = (rinviiVerifica.get(urlDedupKey) ?? 0) + 1;
+    urlSeen.delete(urlDedupKey);
+    if (n > 5) { rinviiVerifica.delete(urlDedupKey); console.warn(`[tg-monitor] ${profileId} — verifica canale non riuscita 5 volte: messaggio abbandonato`); return; }
+    rinviiVerifica.set(urlDedupKey, n);
+    if (rinviiVerifica.size > 500) rinviiVerifica.delete(rinviiVerifica.keys().next().value as string);
+    console.warn(`[tg-monitor] ${profileId} — verifica canale non riuscita: riprovo fra ${n * 60} s`);
+    setTimeout(() => processMessage(userId, urls, autoPublish, messageText, destChannel, forceErrore, platformFilter).catch(() => {}), n * 60_000);
+    return;
+  }
+  rinviiVerifica.delete(urlDedupKey);
 
   // Se autopost è disabilitato nel profilo, non salvare nulla. Fallback al profilo base se secondario senza settings.
   const [settingsRow] = await sql<{ data: unknown }[]>`SELECT data FROM settings WHERE user_id = ${profileId}`.catch(() => []);
@@ -1070,19 +1086,24 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
   if (!savedPosts.length) return;
 
   // Aggiunge alla coda: tutti i post in un unico elemento (singolo o multiplo)
-  const queueRes = await fetch(`http://localhost:${serverPort}/api/autopost`, {
-    method: 'POST',
-    headers,
-    redirect: 'error',
-    body: JSON.stringify({
-      id: crypto.randomUUID(),
-      posts: savedPosts,
-      status: 'draft',
-      scheduled: null,
-      immediate: autoPublish,
-      destChannel: destChannel ?? undefined,
-    }),
+  // Stesso id a ogni tentativo: un secondo inserimento della stessa bozza è impossibile (chiave primaria).
+  // 5xx (es. database momentaneamente non raggiungibile) → fino a 3 tentativi, l'offerta non va persa per un errore breve.
+  const queueBody = JSON.stringify({
+    id: crypto.randomUUID(),
+    posts: savedPosts,
+    status: 'draft',
+    scheduled: null,
+    immediate: autoPublish,
+    destChannel: destChannel ?? undefined,
   });
+  let queueRes!: Response;
+  for (let tentativo = 0; tentativo < 3; tentativo++) {
+    queueRes = await fetch(`http://localhost:${serverPort}/api/autopost`, { method: 'POST', headers, redirect: 'error', body: queueBody });
+    if (queueRes.status < 500) break;
+    await queueRes.text().catch(() => '');
+    await new Promise(r => setTimeout(r, [2000, 5000, 0][tentativo]));
+  }
+  if (queueRes.status === 409) { console.log(`[tg-monitor] ${profileId} — canale eliminato durante l'elaborazione: bozza non creata`); return; }
   if (!queueRes.ok) {
     console.warn('[tg-monitor] errore aggiunta coda:', await queueRes.text());
     return;
