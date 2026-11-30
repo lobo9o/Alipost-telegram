@@ -3,14 +3,13 @@ import { isAuthorizedJob } from '../_utils.js';
 import { generateTerminataImageServer } from '../_imageServer.js';
 import { buildMessage } from '../_buildMessage.js';
 import { checkPostPrice } from '../_priceCheck.js';
-import { conMessaggio } from '../../lib/bloccoMessaggi.js';
+import { conMessaggio, chiaveMessaggio } from '../../lib/bloccoMessaggi.js';
 import { frequenzaAdattivaAttiva, colonnaDisponibile } from '../../lib/pianificaControlli.js';
 import { conPriorita } from '../../lib/amazonContesto.js';
 import { resolveAmazonCreds, type AmazonCreds } from '../../lib/amazonCreds.js';
 import { generateTemplateImageServer, parseTemplateCfg, ensureReplyMarkupCol, terminataReplyMarkup } from './publish.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
 import { esitoTelegram, decidiChiusura, registraChiusura, type EsitoTelegram } from '../../lib/esitoTelegram.js';
-import { conMessaggio, chiaveMessaggio } from '../../lib/bloccoMessaggi.js';
 import { parsePriceText } from '../../lib/parsePrice.js';
 
 // In-memory: timestamp dell'ultimo check per ogni post (reset al riavvio)
