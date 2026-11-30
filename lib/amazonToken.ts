@@ -12,6 +12,8 @@
 // distinguere gli account si usa un'impronta (sha256 del client id, 8 caratteri).
 
 import crypto from 'crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { GestoreAmazon, leggiRetryAfter, type PrioritaRichiesta } from './amazonGestore.js';
 import { prioritaCorrente } from './amazonContesto.js';
 import { upstreamDetail } from './redact.js';
@@ -210,10 +212,14 @@ export async function creatorsFetch(
   const ownerKey = tokenOwner.get(passed);
   const account = (ownerKey ? cache.get(ownerKey)?.fp : undefined) ?? 'sconosc';
   let risposta: Response | null = null;
+  let ultimoTentativo = 0;
   await gestore().esegui(account, priorita, async signal => {
+    const mio = ++ultimoTentativo;
     // nuovo tentativo dopo 429/5xx: la risposta precedente non serve più → corpo rilasciato (niente connessioni appese)
     if (risposta) { const vecchia: Response = risposta; risposta = null; await vecchia.body?.cancel().catch(() => {}); }
     const r = await creatorsFetchDiretto(url, init, op, { signal });
+    // risposta tardiva di un tentativo precedente (scaduto): scartata, non sostituisce mai quella del tentativo in corso
+    if (mio !== ultimoTentativo) { await r.body?.cancel().catch(() => {}); return { status: r.status }; }
     risposta = r;
     let retryAfterS: number | undefined;
     if (r.status === 429) {
@@ -246,17 +252,32 @@ export function gestore(): GestoreAmazon {
   if (!_gestore) {
     const perAccount = jsonEnv(process.env.AMAZON_TPS_PER_ACCOUNT) as Record<string, number> | undefined;
     const gruppi = (jsonEnv(process.env.AMAZON_QUOTA_GRUPPI) ?? {}) as Record<string, string>;   // { "impronta": "gruppo" }
-    _gestore = new GestoreAmazon({
+    const g = new GestoreAmazon({
       tpdPredefinito: Number(process.env.AMAZON_TPD) > 0 ? Number(process.env.AMAZON_TPD) : undefined,   // es. 8640 (iniziale documentato)
       tpdPerAccount: jsonEnv(process.env.AMAZON_TPD_PER_ACCOUNT),
-      gruppoQuota: a => gruppi[a] ?? a,
+      gruppoQuota: a => gruppi[a] ?? a,   // predefinito: un gruppo per credenziale (oggi una per negozio); AMAZON_QUOTA_GRUPPI per unirle
       tpsPredefinito: Math.max(0.1, Number(process.env.AMAZON_TPS ?? 1) || 1),     // 1 TPS = limite iniziale documentato
       tpsPerAccount: perAccount,                                                   // { "impronta": tps } se noto
       tpsGlobale: Number(process.env.AMAZON_TPS_GLOBALE) > 0 ? Number(process.env.AMAZON_TPS_GLOBALE) : undefined,
       maxInCorsoPerAccount: 1,
     });
+    caricaQuote(g);
+    _gestore = g;
   }
   return _gestore;
+}
+
+// ── Conteggio giornaliero (TPD) su file: sopravvive ai riavvii del bot e del Raspberry (perdita massima: l'ultimo minuto) ──
+const fileQuote = () => process.env.AMAZON_QUOTE_FILE || path.join(process.cwd(), '.dati', 'amazon-quote.json');
+export function salvaQuote(g: GestoreAmazon | null = _gestore) {
+  if (!g) return;
+  try { const p = fileQuote(); fs.mkdirSync(path.dirname(p), { recursive: true }); const tmp = `${p}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ salvato: Date.now(), quote: g.istantaneaQuote() }), { mode: 0o600 }); fs.renameSync(tmp, p); } catch (e: any) { console.warn('[amazon] salvataggio quote non riuscito:', e?.message); }
+}
+function caricaQuote(g: GestoreAmazon) {
+  try { const d = JSON.parse(fs.readFileSync(fileQuote(), 'utf8')); if (d?.quote) g.ripristinaQuote(d.quote); } catch { /* nessun file: si parte da zero */ }
+  const t = setInterval(() => salvaQuote(g), 60_000); (t as any).unref?.();
+  process.once('exit', () => salvaQuote(g));
 }
 export function metricheGestore() { return _gestore ? _gestore.metriche() : {}; }
 
