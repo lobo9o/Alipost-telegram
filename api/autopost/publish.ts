@@ -2,7 +2,8 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
 import { redactSecrets } from '../../lib/redact.js';
 import { withErrorHandler, isAuthorizedJob } from '../_utils.js';
-import { checkPostPrice } from '../_priceCheck.js';
+import { checkPostPrice, prezziRaggruppatiAmazon, raggruppamentoAttivo } from '../_priceCheck.js';
+import { conPriorita, prioritaControllo } from '../../lib/amazonContesto.js';
 import { resolveAmazonCreds, hasUnexpectedEnvTag } from '../../lib/amazonCreds.js';
 import { getProductEmoji } from '../_titleFormat.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
@@ -1310,7 +1311,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       // Gli item immediate=true sono catturati in tempo reale dal tg-monitor: il prezzo era valido
       // al momento della pubblicazione nel canale sorgente (coupon, offerta flash, ecc.).
       if (!isMulti && candidatePost.platform !== 'aliexpress' && !candidate.immediate) {
-        const priceCheck = await checkPostPrice(candidatePost, cfg, rowAmazonCreds);
+        const priceCheck = await conPriorita('recente', () => checkPostPrice(candidatePost, cfg, rowAmazonCreds));
         if (!priceCheck.valid) {
           console.log(`[autopost] prezzo scaduto userId=${userId} postId=${candidatePost.id}: ${priceCheck.reason}`);
           await sql`DELETE FROM autopost_queue WHERE id = ${candidate.id}`.catch(() => {});
@@ -2207,7 +2208,8 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
           layout_id AS "layoutId",
           COALESCE(is_multi, false) AS "isMulti",
           COALESCE(multi_items, '[]'::jsonb) AS "multiItems",
-          reply_markup AS "replyMarkup"
+          reply_markup AS "replyMarkup",
+          published_at AS "publishedAt"
       `;
       await ensureReplyMarkupCol();
       // Query separata per post ERRORE: priorità assoluta, slot dedicati, intervallo breve
@@ -2267,6 +2269,19 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       for (const tr of termTagRows) termCustomTags[String(tr.name)] = String(tr.value ?? '');
 
       console.log(`[autopost] price-check ${userId}: trovati ${toCheck.length} post da verificare`);
+      // GetItems raggruppati (fino a 10 ASIN, stesso account = credenziali del ciclo; ASIN ripetuti in più canali chiesti una volta).
+      // Ogni post viene poi valutato separatamente con i propri prezzi, soglie e configurazione.
+      const prezziNoti = new Map<string, any>();
+      if (raggruppamentoAttivo() && rowAmazonCreds) {
+        const daChiedere = (toCheck as any[]).filter(p => p.platform !== 'aliexpress' && p.productId && (!p.isMulti || String(p.customText ?? '').toUpperCase().includes('ERRORE')));
+        for (const classe of ['errore', 'recente', 'vecchio'] as const) {
+          const gruppo = daChiedere.filter(p => prioritaControllo(p) === classe);
+          if (!gruppo.length) continue;
+          const esiti = await prezziRaggruppatiAmazon(gruppo, rowAmazonCreds, classe).catch((e: any) => { console.warn('[autopost] price-check raggruppato:', e?.message ?? e); return new Map(); });
+          for (const [id, e] of esiti) prezziNoti.set(id, e);
+        }
+        console.log(`[autopost] price-check ${userId}: ${prezziNoti.size} prezzi da GetItems raggruppati`);
+      }
       for (const pub of toCheck) {
         // Aggiorna subito per evitare doppio check in run sovrapposti
         await sql`UPDATE published_posts SET last_checked_at = now() WHERE id = ${pub.id}`.catch(() => {});
@@ -2275,7 +2290,8 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
         if (pub.platform === 'aliexpress') continue;
         // Multi-post: terminati solo se sono errori di prezzo (customText contiene "ERRORE")
         if (pub.isMulti && !String(pub.customText ?? '').toUpperCase().includes('ERRORE')) continue;
-        const check = await checkPostPrice(pub as any, cfg, rowAmazonCreds).catch(() => ({ valid: true as const, currentPrice: undefined as number | undefined }));
+        const check = await conPriorita(prioritaControllo(pub as any), () => checkPostPrice(pub as any, cfg, rowAmazonCreds, prezziNoti.get(String(pub.id))))
+          .catch(() => ({ valid: true as const, currentPrice: undefined as number | undefined }));
         console.log(`[autopost] price-check ${pub.productId}: valid=${check.valid} price=${check.currentPrice ?? '-'} stored=${pub.discountedPrice} orig=${pub.originalPrice} chatId=${pub.chatId}`);
 
         // Registra il prezzo corrente nello storico anche se valido

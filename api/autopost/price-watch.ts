@@ -3,6 +3,7 @@ import { isAuthorizedJob } from '../_utils.js';
 import { generateTerminataImageServer } from '../_imageServer.js';
 import { buildMessage } from '../_buildMessage.js';
 import { checkPostPrice } from '../_priceCheck.js';
+import { conPriorita } from '../../lib/amazonContesto.js';
 import { resolveAmazonCreds, type AmazonCreds } from '../../lib/amazonCreds.js';
 import { generateTemplateImageServer, parseTemplateCfg, ensureReplyMarkupCol, terminataReplyMarkup } from './publish.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
@@ -59,7 +60,7 @@ async function scrapeAmazonPrice(domain: string, asin: string): Promise<number |
 // Ottieni prezzo corrente: prima PA API (via checkPostPrice), poi scraping HTML come fallback.
 // Ritorna { price, unavailable } — unavailable=true se il prodotto non è più su Amazon.
 async function getCurrentPrice(post: any, cfg: Record<string, any>, amazonCreds: AmazonCreds | null): Promise<{ price: number | null; unavailable: boolean; nonVerificato?: boolean }> {
-  const check = await checkPostPrice(post, cfg, amazonCreds, { segnalaErroriApi: true }).catch(() => null);
+  const check = await conPriorita('errore', () => checkPostPrice(post, cfg, amazonCreds, undefined, { segnalaErroriApi: true })).catch(() => null);
   // Errore dell'API o timeout: nessuna decisione, nessuno scraping, nessun conteggio verso la chiusura (si riprova al giro dopo)
   if (check === null || check.nonVerificato) return { price: null, unavailable: false, nonVerificato: true };
   // valid:false dalla PA API = prodotto non più disponibile → termina subito

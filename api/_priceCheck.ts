@@ -1,7 +1,9 @@
 import crypto from 'crypto';
 import { parsePriceText } from '../lib/parsePrice.js';
 import type { AmazonCreds } from '../lib/amazonCreds.js';
-import { getCreatorsToken, creatorsFetch, LEGACY_PACING_MS } from '../lib/amazonToken.js';
+import { getCreatorsToken, creatorsFetch, LEGACY_PACING_MS, fingerprint } from '../lib/amazonToken.js';
+import { controllaPrezzi, type AccountAmazon, type EsitoPrezzo, type StatoPrezzo } from '../lib/prezziRaggruppati.js';
+import type { PrioritaRichiesta } from '../lib/amazonGestore.js';
 
 
 const MARKETPLACE_DOMAINS: Record<string, string> = {
@@ -29,8 +31,8 @@ async function fetchAmazonPrice(asin: string, credentialId: string, credentialSe
     headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}`, 'x-marketplace': domain, 'User-Agent': 'creatorsapi-nodejs-sdk/1.2.0' },
     body: JSON.stringify({ itemIds: [asin], partnerTag, partnerType: 'associates', resources: ['offersV2.listings.price'] }),
   }, 'getItems', { pacingMs: LEGACY_PACING_MS });
-  // Con segnalaErroriApi (solo price-watch) un errore dell'API (429, 5xx, …) non è "prezzo assente": eccezione → nessuna decisione
-  if (!res.ok) { if (segnalaErroriApi) throw new Error(`Creators API ${res.status}`); return null; }
+  // 429/5xx/altro: errore dell'API, NON prova che l'offerta sia scaduta → nessuna decisione (prima: ripiego sulla pagina)
+  if (!res.ok) throw new Error(`Creators API ${res.status}`);
   const data = await res.json() as any;
   const items = (data?.itemsResult?.items ?? data?.ItemsResult?.Items) as any[];
   const listings = items?.[0]?.offersV2?.listings;
@@ -85,6 +87,51 @@ export interface PriceCheckResult {
 // (8% copre offerte dal ~7% di sconto in su; 15% era troppo permissivo per sconti piccoli)
 const PRICE_TOLERANCE = 0.08;
 
+/** Decisione sulla scadenza (criteri invariati rispetto a prima). */
+export function valutaPrezzo(post: Record<string, any>, currentPrice: number): PriceCheckResult {
+  const storedPrice = Number(post.discountedPrice);
+  const originalPrice = Number(post.originalPrice ?? 0);
+  const isErrorePrezzo = String(post.customText ?? '').toUpperCase().includes('ERRORE');
+
+  if (isErrorePrezzo) {
+    // Per errori di prezzo il "prezzo originale" non è affidabile (il prezzo può
+    // ripristinarsi a un valore diverso da quello indicato nel post). Termina se
+    // il prezzo attuale supera del 50% il prezzo errato: qualsiasi rientro significativo
+    // indica che l'errore è stato corretto da Amazon.
+    if (currentPrice > storedPrice * 1.5) {
+      return {
+        valid: false,
+        reason: `Errore prezzo rientrato: ${currentPrice.toFixed(2)} > soglia ${(storedPrice * 1.5).toFixed(2)} (1.5× prezzo errore ${storedPrice.toFixed(2)})`,
+        currentPrice,
+      };
+    }
+  } else if (originalPrice > storedPrice * 1.10) {
+    // Offerta normale: termina se il prezzo è tornato al 95% o più del prezzo originale.
+    // La tolleranza del 5% copre piccole fluttuazioni (es. 7.26 vs originale 7.33).
+    if (currentPrice > originalPrice * 0.95) {
+      return {
+        valid: false,
+        reason: `Offerta scaduta: ${currentPrice.toFixed(2)} ≥ 95% del prezzo originale ${originalPrice.toFixed(2)}`,
+        currentPrice,
+      };
+    }
+  }
+  // Senza originalPrice utile: non terminare su variazione di prezzo (troppi falsi positivi).
+  // La terminazione avviene solo tramite scraping "non disponibile" (vedi sopra).
+
+  // Fallback senza originalPrice utile: termina se il prezzo attuale è almeno 3× quello pubblicato.
+  // Copre errori di prezzo non marcati come ERRORE (es. salvato 100€, attuale 763€ = 7.6×).
+  if (currentPrice > storedPrice * 3) {
+    return {
+      valid: false,
+      reason: `Prezzo rientrato: ${currentPrice.toFixed(2)} > 3× il prezzo pubblicato (${storedPrice.toFixed(2)})`,
+      currentPrice,
+    };
+  }
+
+  return { valid: true, currentPrice };
+}
+
 export async function checkPostPrice(
   post: Record<string, any>,
   cfg: Record<string, any>,
@@ -94,6 +141,8 @@ export async function checkPostPrice(
    * null = nessuna credenziale disponibile → controllo non eseguibile ({ valid: true }).
    */
   amazonCreds?: AmazonCreds | null,
+  /** Prezzo già recuperato con una GetItems raggruppata (stesso account): evita una seconda richiesta. */
+  prezzoNoto?: { stato: StatoPrezzo; prezzo: number | null },
   opts: { segnalaErroriApi?: boolean } = {},
 ): Promise<PriceCheckResult> {
   const storedPrice  = Number(post.discountedPrice);
@@ -119,8 +168,12 @@ export async function checkPostPrice(
 
       if (!credentialId || !credentialSecret || !apiTag) return { valid: true };
 
-      currentPrice = await withTimeout(
-        fetchAmazonPrice(post.productId, credentialId, credentialSecret, apiTag, version, marketplaceCode, !!opts.segnalaErroriApi),
+      if (prezzoNoto) {
+        // limite/errore dell'API: nessuna decisione (l'offerta resta aperta e verrà ricontrollata)
+        if (prezzoNoto.stato === 'limite' || prezzoNoto.stato === 'errore') return { valid: true, nonVerificato: true };
+        currentPrice = prezzoNoto.stato === 'ok' ? prezzoNoto.prezzo : null;   // senza prezzo / non restituito → come oggi
+      } else currentPrice = await withTimeout(
+        fetchAmazonPrice(post.productId, credentialId, credentialSecret, apiTag, version, marketplaceCode),
         10_000,
       );
 
@@ -184,49 +237,32 @@ export async function checkPostPrice(
       if (currentPrice === null) return { valid: true }; // impossibile verificare → considera valido
     }
 
-    const isErrorePrezzo = String(post.customText ?? '').toUpperCase().includes('ERRORE');
-
-    if (isErrorePrezzo) {
-      // Per errori di prezzo il "prezzo originale" non è affidabile (il prezzo può
-      // ripristinarsi a un valore diverso da quello indicato nel post). Termina se
-      // il prezzo attuale supera del 50% il prezzo errato: qualsiasi rientro significativo
-      // indica che l'errore è stato corretto da Amazon.
-      if (currentPrice > storedPrice * 1.5) {
-        return {
-          valid: false,
-          reason: `Errore prezzo rientrato: ${currentPrice.toFixed(2)} > soglia ${(storedPrice * 1.5).toFixed(2)} (1.5× prezzo errore ${storedPrice.toFixed(2)})`,
-          currentPrice,
-        };
-      }
-    } else if (originalPrice > storedPrice * 1.10) {
-      // Offerta normale: termina se il prezzo è tornato al 95% o più del prezzo originale.
-      // La tolleranza del 5% copre piccole fluttuazioni (es. 7.26 vs originale 7.33).
-      if (currentPrice > originalPrice * 0.95) {
-        return {
-          valid: false,
-          reason: `Offerta scaduta: ${currentPrice.toFixed(2)} ≥ 95% del prezzo originale ${originalPrice.toFixed(2)}`,
-          currentPrice,
-        };
-      }
-    }
-    // Senza originalPrice utile: non terminare su variazione di prezzo (troppi falsi positivi).
-    // La terminazione avviene solo tramite scraping "non disponibile" (vedi sopra).
-
-    // Fallback senza originalPrice utile: termina se il prezzo attuale è almeno 3× quello pubblicato.
-    // Copre errori di prezzo non marcati come ERRORE (es. salvato 100€, attuale 763€ = 7.6×).
-    if (currentPrice > storedPrice * 3) {
-      return {
-        valid: false,
-        reason: `Prezzo rientrato: ${currentPrice.toFixed(2)} > 3× il prezzo pubblicato (${storedPrice.toFixed(2)})`,
-        currentPrice,
-      };
-    }
-
-    return { valid: true, currentPrice };
+    return valutaPrezzo(post, currentPrice);
 
   } catch (e) {
     // Timeout o errore API → pubblica comunque (fail open)
     console.warn('[priceCheck] errore, skip check:', e instanceof Error ? e.message : e);
     return { valid: true, nonVerificato: true };
   }
+}
+
+// ── Controlli raggruppati: fino a 10 ASIN per GetItems, solo richieste dello stesso account (lib/prezziRaggruppati.ts) ──
+export const raggruppamentoAttivo = () => String(process.env.AMAZON_RAGGRUPPA ?? 'on').toLowerCase() !== 'off';
+
+export async function prezziRaggruppatiAmazon(
+  posts: { id: string; productId: string }[], creds: AmazonCreds, priorita: PrioritaRichiesta,
+): Promise<Map<string, EsitoPrezzo>> {
+  const domain = MARKETPLACE_DOMAINS[creds.marketplaceCode] ?? 'www.amazon.it';
+  const account: AccountAmazon = { impronta: fingerprint(creds.credentialId), credentialId: creds.credentialId, credentialSecret: creds.credentialSecret,
+    version: creds.version, marketplace: domain, partnerTag: creds.apiPartnerTag };
+  const richieste = posts.filter(p => p.productId).map(p => ({ postId: String(p.id), asin: String(p.productId), account }));
+  return controllaPrezzi(richieste, async (g, asin) => {
+    const token = await getAmazonToken(g.account.credentialId, g.account.credentialSecret, g.account.version);
+    const res = await creatorsFetch('https://creatorsapi.amazon/catalog/v1/getItems', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}`, 'x-marketplace': g.account.marketplace, 'User-Agent': 'creatorsapi-nodejs-sdk/1.2.0' },
+      body: JSON.stringify({ itemIds: asin, partnerTag: g.account.partnerTag, partnerType: 'associates', resources: g.risorse }),
+    }, 'getItems', { priorita });
+    return { status: res.status, corpo: res.ok ? await res.json().catch(() => undefined) : undefined };
+  });
 }

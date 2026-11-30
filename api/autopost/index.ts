@@ -4,6 +4,7 @@ import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
 import { withErrorHandler, allowMethods, requireUserId, isInternalRequest } from '../_utils.js';
 import { checkAndMarkHistoricalLow } from '../_historicalLow.js';
 import { checkPostPrice } from '../_priceCheck.js';
+import { conPriorita } from '../../lib/amazonContesto.js';
 import { resolveAmazonCreds } from '../../lib/amazonCreds.js';
 
 async function ensureColumns() {
@@ -77,7 +78,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     const [cfgRow] = await sql`SELECT data FROM settings WHERE user_id = ${userId}`.catch(() => [null]);
     const cfg = typeof cfgRow?.data === 'string' ? JSON.parse(cfgRow.data) : (cfgRow?.data ?? {});
     const { creds: amazonCreds } = await resolveAmazonCreds(userId, cfg).catch(() => ({ creds: undefined as any }));
-    const priceCheck = await checkPostPrice(firstPost, cfg, amazonCreds).catch(() => ({ valid: true as const }));
+    const priceCheck = await conPriorita('manuale', () => checkPostPrice(firstPost, cfg, amazonCreds)).catch(() => ({ valid: true as const }));
     if (!priceCheck.valid) {
       res.status(422).json({ error: `Offerta scaduta: ${priceCheck.reason}` });
       return;
