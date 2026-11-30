@@ -1,5 +1,6 @@
 import { withErrorHandler, requireUserId } from '../_utils.js';
 import sql from '../../lib/db.js';
+import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
 
 export default withErrorHandler(async (req, res) => {
   const userId = requireUserId(req, res);
@@ -30,6 +31,7 @@ export default withErrorHandler(async (req, res) => {
 
     if (typeof dest_channel !== 'undefined') {
       const val = dest_channel === '' || dest_channel === null ? null : String(dest_channel);
+      if (val) { const esito = await verificaCanale(sql, userId, val); if (esito !== 'consentito') { rifiuta(res, esito); return; } }
       await sql`UPDATE tg_monitor_channels SET dest_channel = ${val} WHERE id = ${id} AND user_id = ${userId}`;
     }
     if (typeof force_errore === 'boolean') {

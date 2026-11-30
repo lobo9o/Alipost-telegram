@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
-import { withErrorHandler, allowMethods, requireUserId } from '../_utils.js';
+import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
+import { withErrorHandler, allowMethods, requireUserId, isInternalRequest } from '../_utils.js';
 import { checkAndMarkHistoricalLow } from '../_historicalLow.js';
 import { checkPostPrice } from '../_priceCheck.js';
 
@@ -57,6 +58,10 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
 
   const { id, posts = [], status = 'draft', scheduled = null, silenzioso = null, immediate = false, destChannel = null } = req.body ?? {};
   if (!id) { res.status(400).json({ error: 'id required' }); return; }
+  if (destChannel && !isInternalRequest(req)) {
+    const esito = await verificaCanale(sql, userId, String(destChannel));
+  if (esito !== 'consentito') { rifiuta(res, esito); return; }
+  }
   const postsForDb = posts as any[];
 
   // Verifica prezzo prima di accodare (solo post Amazon singoli — AliExpress non controllato).

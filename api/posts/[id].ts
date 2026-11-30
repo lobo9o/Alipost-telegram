@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
-import { withErrorHandler, allowMethods, requireUserId } from '../_utils.js';
+import { verificaCanale, verificaMessaggio, rifiuta } from '../../lib/proprietaCanali.js';
+import { isInternalRequest, withErrorHandler, allowMethods, requireUserId } from '../_utils.js';
 import { getProductEmoji } from '../_titleFormat.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
 import { generateTerminataImageServer } from '../_imageServer.js';
@@ -434,6 +435,12 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       telegramMode, telegramText, layoutContenuto: patchLayout, postData,
       multiItemIndex, multiItemAll, updatedFields,
     } = req.body ?? {};
+    // Il messaggio Telegram indicato dal client deve essere un messaggio registrato a nome di questo utente, in un canale che
+    // l'utente amministra (prima: qualsiasi chatId/messageId in cui il bot è amministratore, anche di altri utenti).
+    if (chatId && messageId && !isInternalRequest(req)) {
+      const esito = await verificaMessaggio(sql, userId, chatId, messageId);
+      if (esito !== 'consentito') { rifiuta(res, esito, 'messaggio'); return; }
+    }
 
     // ── action: editPublished — modifica completa di un post pubblicato ──────
     if (action === 'editPublished') {
@@ -762,6 +769,11 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     ? channels[0]
     : (bodyChannel ? String(bodyChannel) : channels[0]);
   console.log('[publish] channel selected:', channel);
+  // Canale scelto dal client (o dal profilo indicato dal client): deve essere configurato per l'utente e da lui amministrato
+  if (!envChannelOverride && !isInternalRequest(req)) {
+    const esito = await verificaCanale(sql, userId, channel);
+    if (esito !== 'consentito') { rifiuta(res, esito); return; }
+  }
 
   // Build affiliate URL: per Amazon ricostruisce sempre con il tag dell'utente corrente
   // per evitare che post copiati da altri canali usino il tag affiliato sbagliato

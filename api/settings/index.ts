@@ -1,7 +1,8 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
-import { withErrorHandler, allowMethods, requireUserId } from '../_utils.js';
+import { withErrorHandler, allowMethods, requireUserId, isInternalRequest } from '../_utils.js';
 import { stripAdminOnlyFields, keepAdminFieldsSql } from '../../lib/adminFields.js';
+import { primoCanaleNonAmministrato } from '../../lib/proprietaCanali.js';
 
 // Campi condivisi dal profilo primario — mai salvati nei profili secondari
 const SHARED_AMAZON_FIELDS = ['credentialId', 'credentialSecret', 'marketplace', 'version'] as const;
@@ -145,6 +146,20 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   const toSave = stripAdminOnlyFields(withChannels);
   if (data && typeof data === 'object' && 'blocked' in data) {
     console.warn('[settings] SAVE userId:', userId, '— campo "blocked" ignorato (solo admin)');
+  }
+  if (!isInternalRequest(req)) {
+    // canali già configurati per questo utente: nessuna nuova verifica; quelli nuovi devono essere amministrati dall'utente
+    const root = userId.split(':')[0];
+    const righe = await sql`SELECT user_id, data FROM settings WHERE user_id = ${root} OR split_part(user_id, ':', 1) = ${root}`;
+    const gia = new Set<string>();
+    for (const r of righe) { const l = leggiImpostazioni(r.data); const d: any = l.ok ? l.data : {}; for (const c of d.channels ?? []) gia.add(String(c)); if (String(r.user_id).includes(':')) gia.add(String(r.user_id).split(':').slice(1).join(':')); }
+    const daProfilo = isSecondary ? [userId.split(':').slice(1).join(':')] : [];
+    const nuovi = [...new Set([...channels.map(String), ...daProfilo])].filter(c => !gia.has(c));
+    const no = await primoCanaleNonAmministrato(userId, nuovi);
+    if (no) {
+      if (no.esito === 'sconosciuto') { res.status(503).json({ error: `Verifica del canale ${no.canale} non riuscita, riprova fra poco` }); return; }
+      res.status(403).json({ error: `Non risulti amministratore del canale ${no.canale}: aggiungi il canale solo se ne sei amministratore e il bot è nel canale` }); return;
+    }
   }
   console.log('[settings] SAVE userId:', userId, 'channels:', channels, 'secondary:', isSecondary);
   const scritte = await sql`

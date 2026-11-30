@@ -1,4 +1,5 @@
 import sql from '../../lib/db.js';
+import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
 import { requireUserId } from '../_utils.js';
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
@@ -137,6 +138,7 @@ export default async function handler(req: any, res: any) {
     if (!question || !Array.isArray(answers) || answers.length < 2 || !channelId) {
       return res.status(400).json({ error: 'Dati mancanti' });
     }
+    { const esito = await verificaCanale(sql, userId, String(channelId)); if (esito !== 'consentito') { rifiuta(res, esito); return; } }
     if (!prizeCode && !prizeLink) return res.status(400).json({ error: 'Inserisci almeno il codice o il link del buono' });
     const correctIdx = (answers as any[]).findIndex((a: any) => a.correct);
     if (correctIdx < 0) return res.status(400).json({ error: 'Nessuna risposta corretta selezionata' });

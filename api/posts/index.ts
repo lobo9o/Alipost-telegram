@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
-import { withErrorHandler, allowMethods, requireUserId, isAuthorizedJob } from '../_utils.js';
+import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
+import { withErrorHandler, allowMethods, requireUserId, isAuthorizedJob, isInternalRequest } from '../_utils.js';
 import { buildMessage } from '../_buildMessage.js';
 import { keyboardForPublishedId } from '../autopost/publish.js';
 
@@ -305,6 +306,10 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
 
     if (req.method === 'POST') {
       const p = req.body ?? {};
+      if (!isInternalRequest(req)) {
+        const esito = await verificaCanale(sql, userId, String(p.chatId ?? ''));
+        if (esito !== 'consentito') { rifiuta(res, esito); return; }
+      }
       const multiItemsJson = p.multiItems ? sql.json(p.multiItems) : null;
       const genImg = (p.generatedImage && typeof p.generatedImage === 'string' && p.generatedImage.startsWith('data:image/')) ? p.generatedImage : null;
       await sql`

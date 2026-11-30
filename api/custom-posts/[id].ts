@@ -1,5 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
+import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
 import { withErrorHandler, allowMethods, requireUserId } from '../_utils.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
 
@@ -168,6 +169,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   if (req.method === 'POST') {
     const { channel } = req.body ?? {};
     if (!channel) { res.status(400).json({ error: 'channel required' }); return; }
+    { const esito = await verificaCanale(sql, userId, String(channel)); if (esito !== 'consentito') { rifiuta(res, esito); return; } }
     const [post] = await sql`SELECT * FROM custom_posts WHERE id = ${id} AND user_id = ${userId}`;
     if (!post) { res.status(404).json({ error: 'Not found' }); return; }
     const result = await sendCustomPost(post, channel, userId);
@@ -178,6 +180,10 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
 
   // PUT — aggiorna
   const { title, image, body, keyboard, schedules } = req.body ?? {};
+  // canali delle programmazioni: verificati al salvataggio (il timer poi pubblica senza ricontrollare)
+  for (const c of [...new Set((Array.isArray(schedules) ? schedules : []).map((x: any) => String(x?.channel ?? '')).filter(Boolean))]) {
+    const esito = await verificaCanale(sql, userId, c as string); if (esito !== 'consentito') { rifiuta(res, esito); return; }
+  }
   const [row] = await sql`
     UPDATE custom_posts SET
       title = ${title ?? ''}, image = ${image ?? ''}, body = ${body ?? ''},
