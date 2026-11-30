@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
-import { withErrorHandler, allowMethods, requireUserId } from '../_utils.js';
+import { withErrorHandler, allowMethods, requireUserId, isInternalRequest } from '../_utils.js';
+import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
 
 export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) => {
   if (!allowMethods(['PUT', 'DELETE'], req, res)) return;
@@ -24,6 +25,11 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   // Aggiorna solo dest_channel — usato dalla QueuePage quando l'utente seleziona un canale
   if (hasDestChannel && !hasPosts && !hasStatus && !hasScheduled && !hasSilenzioso) {
     const destCh = body.destChannel === '' ? null : (body.destChannel ?? null);
+    // il canale scelto deve essere dell'utente (prima: qualsiasi canale in cui il bot è amministratore, anche di altri utenti)
+    if (destCh && !isInternalRequest(req)) {
+      const esito = await verificaCanale(sql, userId, String(destCh));
+      if (esito !== 'consentito') { rifiuta(res, esito); return; }
+    }
     const rows = await sql`
       UPDATE autopost_queue SET dest_channel = ${destCh}
       WHERE id = ${id} AND user_id = ${userId}
