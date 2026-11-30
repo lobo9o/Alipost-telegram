@@ -47,6 +47,7 @@ export interface OpzioniGestore {
   tpdPerAccount?: Record<string, number>;
   riservaTpd?: number;                           // quota del TPD riservata a Monitor, errori di prezzo e ricerca manuale (predefinito 0,1)
   gruppoQuota?: (account: string) => string;     // credenziali che condividono la stessa quota Amazon → stesso gruppo
+  usoIniziale?: (account: string) => number;     // invii già da considerare usati quando un gruppo compare la prima volta (es. conteggio perso)
   tentativi429?: Partial<Record<Priorita, number>>;   // nuovi tentativi dopo un 429
   tentativiErrore?: Partial<Record<Priorita, number>>;// nuovi tentativi dopo 5xx/timeout
   invecchiamentoMs?: number;                     // attesa oltre la quale una richiesta meno importante è "affamata"
@@ -81,6 +82,7 @@ interface Config {
   orologio: Orologio; casuale: () => number;
   maxZombiePerAccount: number; zombieAvvisoMs: number; tpdPredefinito?: number; tpdPerAccount?: Record<string, number>; riservaTpd: number;
   gruppoQuota: (account: string) => string;
+  usoIniziale?: (account: string) => number;
 }
 
 export class GestoreAmazon {
@@ -98,7 +100,7 @@ export class GestoreAmazon {
       invecchiamentoMs: opz.invecchiamentoMs ?? 90_000, quotaAffamati: opz.quotaAffamati ?? 5, orologio: opz.orologio ?? orologioReale, casuale: opz.casuale ?? Math.random,
       maxZombiePerAccount: opz.maxZombiePerAccount ?? 2, zombieAvvisoMs: opz.zombieAvvisoMs ?? 10 * 60_000,
       tpdPredefinito: opz.tpdPredefinito, tpdPerAccount: opz.tpdPerAccount, riservaTpd: opz.riservaTpd ?? 0.1,
-      gruppoQuota: opz.gruppoQuota ?? ((a: string) => a),
+      gruppoQuota: opz.gruppoQuota ?? ((a: string) => a), usoIniziale: opz.usoIniziale,
     } as Config;
   }
 
@@ -150,6 +152,7 @@ export class GestoreAmazon {
       this.pulisci();
       st = { code: { monitor: [], errore: [], manuale: [], recente: [], vecchio: [], fondo: [] }, inCorso: 0, prossimoSlot: 0, pausaFondoFino: 0, pausaTuttiFino: 0, consecutivi429: 0, slotDaUltimoAffamato: 0, ultimoUso: this.o.orologio.now(), zombie: 0, minuti: new Int32Array(1440), minutoBase: Math.floor(this.o.orologio.now() / 60_000) };
       this.account.set(account, st);
+      const u = this.o.usoIniziale?.(account) ?? 0; if (u > 0) st.minuti[st.minutoBase % 1440] += Math.ceil(u);
     }
     return st;
   }
@@ -187,6 +190,8 @@ export class GestoreAmazon {
     for (const [k, st] of this.account) { this.allinea(st, this.o.orologio.now()); if (st.minuti.some(x => x > 0)) out[k] = { minutoBase: st.minutoBase, minuti: Array.from(st.minuti) }; }
     return out;
   }
+  /** Aggiunge n invii al minuto corrente di un gruppo (margine per gli invii non salvati prima di un arresto improvviso). */
+  aggiungiUsati(account: string, n: number) { const st = this.stato(this.o.gruppoQuota(account)); this.allinea(st, this.o.orologio.now()); st.minuti[st.minutoBase % 1440] += Math.max(0, Math.ceil(n)); }
   /** Ripristino all'avvio: i minuti più vecchi di 24 h vengono scartati automaticamente. */
   ripristinaQuote(q: Record<string, { minutoBase: number; minuti: number[] }>) {
     for (const [k, v] of Object.entries(q ?? {})) {
