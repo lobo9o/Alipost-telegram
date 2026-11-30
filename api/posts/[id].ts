@@ -2,6 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
 import { verificaCanale, verificaMessaggio, rifiuta } from '../../lib/proprietaCanali.js';
 import { isInternalRequest, withErrorHandler, allowMethods, requireUserId } from '../_utils.js';
+import { provaBloccare, sblocca, chiaveMessaggio } from '../../lib/bloccoMessaggi.js';
 import { getProductEmoji } from '../_titleFormat.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
 import { esitoTelegram, chiusuraRegistrabile } from '../../lib/esitoTelegram.js';
@@ -430,6 +431,12 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
 
   // ── PATCH — edit already-published Telegram message ─────────
   if (req.method === 'PATCH') {
+    // un solo intervento alla volta sullo stesso messaggio (controlli automatici, price-watch, modifiche manuali)
+    // chiave del messaggio Telegram reale (dal database: non dal client)
+    const [rigaMsg] = await sql`SELECT chat_id, message_id FROM published_posts WHERE id = ${id} AND user_id = ${userId}`.catch(() => [] as any[]);
+    const chiaveMsg = chiaveMessaggio(rigaMsg?.chat_id ?? (req.body ?? {}).chatId, rigaMsg?.message_id ?? (req.body ?? {}).messageId, id);
+    if (!provaBloccare(chiaveMsg)) { res.status(409).json({ error: 'Messaggio in aggiornamento da un controllo automatico: riprova fra poco' }); return; }
+    try {
     const {
       action,
       chatId, messageId, newCaption, terminata, newImage,
@@ -733,6 +740,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
 
     res.json({ ok: true });
     return;
+    } finally { sblocca(chiaveMsg); }
   }
 
   // ── POST — publish to Telegram ───────────────────────────────

@@ -4,7 +4,8 @@
 //
 // Garanzie:
 //  · un solo ciclo per utente radice (tutti i canali dell'utente insieme → GetItems raggruppati anche fra canali);
-//  · selezione e "presa in carico" nella stessa istruzione (FOR UPDATE SKIP LOCKED + lease): cicli sovrapposti non
+//  · selezione e "presa in carico" nella stessa istruzione (FOR UPDATE SKIP LOCKED + lease di 35 min, più lungo dell'attesa
+//    massima nel gestore): cicli sovrapposti non
 //    controllano due volte lo stesso post;
 //  · budget per ciclo: nessuna raffica dopo un riavvio, i lavori scaduti si smaltiscono a rate dal più vecchio (nessuna fame);
 //  · gli errori di prezzo recenti passano sempre per primi (non aspettano migliaia di vecchi post);
@@ -14,6 +15,10 @@ export interface Livello { finoMin: number; ogniMin: number }
 export interface ConfigFrequenza { errore: Livello[]; normale: Livello[]; leaseMin: number; budgetPerCiclo: number; variazione: number }
 
 const INF = Number.POSITIVE_INFINITY;
+/** Configurazione APPROVATA il 30/11: errori come la proposta, offerte normali "intensiva" (simulazione 7 giorni). */
+export const INTENSIVA_NORMALI: Livello[] = [
+  { finoMin: 1440, ogniMin: 15 }, { finoMin: 3 * 1440, ogniMin: 30 }, { finoMin: 7 * 1440, ogniMin: 60 }, { finoMin: Infinity, ogniMin: 120 },
+];
 /** Proposta dell'utente (30/11). */
 export const PROPOSTA: ConfigFrequenza = {
   errore: [
@@ -24,7 +29,7 @@ export const PROPOSTA: ConfigFrequenza = {
     { finoMin: 120, ogniMin: 15 }, { finoMin: 720, ogniMin: 30 }, { finoMin: 1440, ogniMin: 60 },
     { finoMin: 3 * 1440, ogniMin: 180 }, { finoMin: 7 * 1440, ogniMin: 360 }, { finoMin: INF, ogniMin: 1440 },
   ],
-  leaseMin: 10, budgetPerCiclo: 60, variazione: 0.1,
+  leaseMin: 35, budgetPerCiclo: 60, variazione: 0.1,   // lease > attesa massima nel gestore (30 min per i vecchi post)
 };
 
 export function intervalloMin(cfg: ConfigFrequenza, errore: boolean, etaMin: number): number {
@@ -82,3 +87,6 @@ export async function fissaProssimo(sql: any, id: string, cfg: ConfigFrequenza, 
   if (nonVerificato) quando = Math.min(quando, ora + 5 * 60_000);
   await sql`UPDATE published_posts SET next_check_at = ${new Date(quando)} WHERE id = ${id} AND NOT COALESCE(terminata, false)`;
 }
+
+/** Configurazione predefinita della frequenza adattiva: errori come la proposta, offerte normali intensiva. */
+export const APPROVATA: ConfigFrequenza = { ...PROPOSTA, normale: INTENSIVA_NORMALI };

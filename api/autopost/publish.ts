@@ -4,7 +4,8 @@ import { redactSecrets } from '../../lib/redact.js';
 import { withErrorHandler, isAuthorizedJob } from '../_utils.js';
 import { checkPostPrice, prezziRaggruppatiAmazon, raggruppamentoAttivo } from '../_priceCheck.js';
 import { conPriorita, prioritaControllo } from '../../lib/amazonContesto.js';
-import { PROPOSTA, frequenzaAdattivaAttiva, colonnaDisponibile, prendiDovuti, fissaProssimo, controllabile } from '../../lib/pianificaControlli.js';
+import { provaBloccare, sblocca } from '../../lib/bloccoMessaggi.js';
+import { APPROVATA, frequenzaAdattivaAttiva, colonnaDisponibile, prendiDovuti, fissaProssimo, controllabile } from '../../lib/pianificaControlli.js';
 import { resolveAmazonCreds, hasUnexpectedEnvTag } from '../../lib/amazonCreds.js';
 import { getProductEmoji } from '../_titleFormat.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
@@ -2278,10 +2279,10 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
             AND next_check_at IS NULL AND NOT COALESCE(terminata, false) AND platform <> 'aliexpress'
             AND (NOT COALESCE(is_multi, false) OR custom_text ILIKE '%ERRORE%') LIMIT 500)`.catch(() => {});
         toCheck = secondaryPattern
-          ? await prendiDovuti(sql, userId, PROPOSTA, sql`TRUE` /* + filtroPostConfigurati quando unito a fix/canali-rimossi */, selectCols).catch(() => [])
+          ? await prendiDovuti(sql, userId, APPROVATA, sql`TRUE` /* + filtroPostConfigurati quando unito a fix/canali-rimossi */, selectCols).catch(() => [])
           : await sql`WITH d AS (SELECT id AS dovuto_id FROM published_posts WHERE user_id = ${userId} AND NOT COALESCE(terminata, false)
-                AND next_check_at IS NOT NULL AND next_check_at <= now() ORDER BY next_check_at LIMIT ${PROPOSTA.budgetPerCiclo} FOR UPDATE SKIP LOCKED)
-              UPDATE published_posts SET next_check_at = now() + ${PROPOSTA.leaseMin + ' minutes'}::interval, last_checked_at = now()
+                AND next_check_at IS NOT NULL AND next_check_at <= now() ORDER BY next_check_at LIMIT ${APPROVATA.budgetPerCiclo} FOR UPDATE SKIP LOCKED)
+              UPDATE published_posts SET next_check_at = now() + ${APPROVATA.leaseMin + ' minutes'}::interval, last_checked_at = now()
               FROM d WHERE published_posts.id = d.dovuto_id RETURNING ${selectCols}`.catch(() => []);
       }
 
@@ -2311,7 +2312,12 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       }
       for (const pub of toCheck) {
         // Aggiorna subito per evitare doppio check in run sovrapposti (con la frequenza adattiva lo ha già fatto la presa in carico)
-        if (!adattiva) await sql`UPDATE published_posts SET last_checked_at = now() WHERE id = ${pub.id}`.catch(() => {});
+        if (!adattiva) {
+          // presa in carico atomica: se un altro ciclo (es. master e canale insieme) l'ha appena preso, questo lo salta
+          const preso = await sql`UPDATE published_posts SET last_checked_at = now() WHERE id = ${pub.id}
+            AND (last_checked_at IS NULL OR last_checked_at < now() - interval '1 minute') RETURNING id`.catch(() => [{ id: pub.id }]);
+          if (!preso.length) continue;
+        }
         if (adattiva && !controllabile(pub as any)) { await sql`UPDATE published_posts SET next_check_at = NULL WHERE id = ${pub.id}`.catch(() => {}); continue; }
 
         // AliExpress non ha price-check affidabile — skip
@@ -2322,7 +2328,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
           .catch(() => ({ valid: true as const, currentPrice: undefined as number | undefined }));
         console.log(`[autopost] price-check ${pub.productId}: valid=${check.valid} price=${check.currentPrice ?? '-'} stored=${pub.discountedPrice} orig=${pub.originalPrice} chatId=${pub.chatId}`);
 
-        if (adattiva && check.valid) await fissaProssimo(sql, String(pub.id), PROPOSTA, String(pub.customText ?? '').toUpperCase().includes('ERRORE'), (pub as any).publishedAt, !!(check as any).nonVerificato).catch(() => {});
+        if (adattiva && check.valid) await fissaProssimo(sql, String(pub.id), APPROVATA, String(pub.customText ?? '').toUpperCase().includes('ERRORE'), (pub as any).publishedAt, !!(check as any).nonVerificato).catch(() => {});
 
         // Registra il prezzo corrente nello storico anche se valido
         if (check.currentPrice && pub.productId) {

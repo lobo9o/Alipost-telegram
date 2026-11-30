@@ -2,6 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
 import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
 import { withErrorHandler, allowMethods, requireUserId, isAuthorizedJob, isInternalRequest } from '../_utils.js';
+import { provaBloccare, sblocca, chiaveMessaggio } from '../../lib/bloccoMessaggi.js';
 import { buildMessage } from '../_buildMessage.js';
 import { keyboardForPublishedId } from '../autopost/publish.js';
 import { resolveAmazonCreds } from '../../lib/amazonCreds.js';
@@ -199,7 +200,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
           results.push({ id: post.id as string, priceChanged: true, newPrice });
 
           // Edit Telegram message
-          if (tgBase && post.chat_id && post.message_id) {
+          if (tgBase && post.chat_id && post.message_id && provaBloccare(chiaveMessaggio(post.chat_id, post.message_id, post.id))) try {
             const affiliateUrl = `https://${mktDomain}/dp/${asin}?tag=${tag}`;
             const defaultLayout = `🔥 <b>{titolo}</b>\n\n💰 {prezzo_scontato} <s>{prezzo}</s>\n🏷️ Sconto: -{sconto}\n\n{custom}`;
             const caption = buildMessage(
@@ -227,7 +228,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
               tgData = await tgRes.json() as { ok: boolean; description?: string };
             }
             if (!tgData.ok) console.error('[price-check] Telegram edit failed:', tgData.description);
-          }
+          } finally { sblocca(chiaveMessaggio(post.chat_id, post.message_id, post.id)); }
         }
 
         await new Promise(r => setTimeout(r, 1100)); // 1 req/sec between batches

@@ -3,6 +3,8 @@ import { isAuthorizedJob } from '../_utils.js';
 import { generateTerminataImageServer } from '../_imageServer.js';
 import { buildMessage } from '../_buildMessage.js';
 import { checkPostPrice } from '../_priceCheck.js';
+import { conMessaggio } from '../../lib/bloccoMessaggi.js';
+import { frequenzaAdattivaAttiva, colonnaDisponibile } from '../../lib/pianificaControlli.js';
 import { conPriorita } from '../../lib/amazonContesto.js';
 import { resolveAmazonCreds, type AmazonCreds } from '../../lib/amazonCreds.js';
 import { generateTemplateImageServer, parseTemplateCfg, ensureReplyMarkupCol, terminataReplyMarkup } from './publish.js';
@@ -283,6 +285,9 @@ export async function runPriceWatchCheck() {
   const now = Date.now();
   await ensureReplyMarkupCol();
 
+  // Con la frequenza adattiva gli errori di prezzo sono già controllati ogni 1-2 minuti dal passaggio dedicato: price-watch si occupa
+  // solo dei post non ancora pianificati (niente richieste doppie sullo stesso ASIN, niente modifiche concorrenti).
+  const soloNonAdattivi = (frequenzaAdattivaAttiva() && await colonnaDisponibile(sql)) ? sql`next_check_at IS NULL` : sql`TRUE`;
   const posts = await sql<any[]>`
     SELECT id, user_id, product_id AS "productId", platform,
            discounted_price::float AS "discountedPrice",
@@ -297,6 +302,7 @@ export async function runPriceWatchCheck() {
            reply_markup AS "replyMarkup"
     FROM published_posts
     WHERE NOT COALESCE(terminata, false)
+      AND ${soloNonAdattivi}
       AND COALESCE(is_multi, false) = false
       AND platform = 'amazon'
       AND published_at >= now() - interval '24 hours'
