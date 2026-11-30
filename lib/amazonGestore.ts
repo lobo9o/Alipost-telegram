@@ -22,6 +22,14 @@ const CEDONO: Priorita[] = ['recente', 'vecchio', 'fondo'];
 export interface Orologio { now(): number; setTimeout(fn: () => void, ms: number): unknown; clearTimeout(t: unknown): void }
 export const orologioReale: Orologio = { now: () => Date.now(), setTimeout: (f, ms) => setTimeout(f, ms), clearTimeout: t => clearTimeout(t as any) };
 
+/** Retry-After: secondi ("120") o data HTTP ("Wed, 21 Oct 2026 07:28:00 GMT"). Restituisce secondi >= 0 o undefined. */
+export function leggiRetryAfter(v: string | null | undefined, ora = Date.now()): number | undefined {
+  if (v == null || String(v).trim() === '') return undefined;
+  const t = String(v).trim();
+  if (/^\d+(\.\d+)?$/.test(t)) return Number(t);
+  const d = Date.parse(t);
+  return Number.isFinite(d) ? Math.max(0, (d - ora) / 1000) : undefined;
+}
 export interface EsitoChiamata { status: number; retryAfterS?: number }
 export class ErroreGestore extends Error { constructor(public motivo: 'coda-piena' | 'attesa-scaduta' | 'timeout', msg: string) { super(msg); } }
 
@@ -33,6 +41,12 @@ export interface OpzioniGestore {
   limiteCoda?: Partial<Record<Priorita, number>>;
   attesaMaxMs?: Partial<Record<Priorita, number>>;
   timeoutMs?: number;                            // per singola chiamata
+  maxZombiePerAccount?: number;                  // richieste scadute (timeout) ma non ancora terminate davvero: oltre, niente nuovi invii
+  zombieMaxMs?: number;                          // dopo quanto una richiesta scaduta smette di contare (fetch appesa per sempre)
+  tpdPredefinito?: number;                       // limite giornaliero per account (documentato: 8.640 iniziale); assente = nessuno
+  tpdPerAccount?: Record<string, number>;
+  riservaTpd?: number;                           // quota del TPD riservata a Monitor, errori di prezzo e ricerca manuale (predefinito 0,1)
+  gruppoQuota?: (account: string) => string;     // credenziali che condividono la stessa quota Amazon → stesso gruppo
   tentativi429?: Partial<Record<Priorita, number>>;   // nuovi tentativi dopo un 429
   tentativiErrore?: Partial<Record<Priorita, number>>;// nuovi tentativi dopo 5xx/timeout
   invecchiamentoMs?: number;                     // attesa oltre la quale una richiesta meno importante è "affamata"
@@ -49,12 +63,14 @@ const PREDEF = {
 
 interface Lavoro {
   account: string; priorita: Priorita; fn: (signal: AbortSignal) => Promise<EsitoChiamata>;
-  entrata: number; tentativi429: number; tentativiErrore: number; concluso?: boolean;
+  entrata: number; tentativi429: number; tentativiErrore: number; concluso?: boolean; scadutoInCorso?: boolean;
   risolvi: (e: EsitoChiamata) => void; rifiuta: (e: any) => void; timerAttesa?: unknown;
 }
 interface StatoAccount {
   code: Record<Priorita, Lavoro[]>; inCorso: number; prossimoSlot: number; pausaFondoFino: number; pausaTuttiFino: number;
-  consecutivi429: number; timer?: unknown; slotDaUltimoAffamato: number; ultimoUso: number;
+  consecutivi429: number; timer?: unknown; slotDaUltimoAffamato: number; ultimoUso: number; zombie: number;
+  minuti: Int32Array; minutoBase: number;
+  timerBloccato?: boolean;   // timer di attesa per pausa/TPD (non di ritmo): un nuovo lavoro più importante lo annulla   // invii negli ultimi 1.440 minuti (finestra mobile di 24 h, memoria costante)
 }
 type Metriche = { inviate: number; ok: number; r429: number; errori: number; scartate: number; scadute: number; attese: number[] };
 
@@ -63,6 +79,8 @@ interface Config {
   limiteCoda: Record<Priorita, number>; attesaMaxMs: Record<Priorita, number>; timeoutMs: number;
   tentativi429: Record<Priorita, number>; tentativiErrore: Record<Priorita, number>; invecchiamentoMs: number; quotaAffamati: number;
   orologio: Orologio; casuale: () => number;
+  maxZombiePerAccount: number; zombieMaxMs: number; tpdPredefinito?: number; tpdPerAccount?: Record<string, number>; riservaTpd: number;
+  gruppoQuota: (account: string) => string;
 }
 
 export class GestoreAmazon {
@@ -78,12 +96,16 @@ export class GestoreAmazon {
       timeoutMs: opz.timeoutMs ?? 15_000,
       tentativi429: { ...PREDEF.tentativi429, ...opz.tentativi429 }, tentativiErrore: { ...PREDEF.tentativiErrore, ...opz.tentativiErrore },
       invecchiamentoMs: opz.invecchiamentoMs ?? 90_000, quotaAffamati: opz.quotaAffamati ?? 5, orologio: opz.orologio ?? orologioReale, casuale: opz.casuale ?? Math.random,
+      maxZombiePerAccount: opz.maxZombiePerAccount ?? 2, zombieMaxMs: opz.zombieMaxMs ?? 5 * 60_000,
+      tpdPredefinito: opz.tpdPredefinito, tpdPerAccount: opz.tpdPerAccount, riservaTpd: opz.riservaTpd ?? 0.1,
+      gruppoQuota: opz.gruppoQuota ?? ((a: string) => a),
     } as Config;
   }
 
   /** Esegue fn rispettando priorità e limiti dell'account. fn riceve un AbortSignal (timeout) e restituisce status (+ Retry-After). */
   esegui(account: string, prioritaRichiesta: PrioritaRichiesta, fn: (signal: AbortSignal) => Promise<EsitoChiamata>): Promise<EsitoChiamata> {
     const priorita = normalizza(prioritaRichiesta);
+    account = this.o.gruppoQuota(account);   // stessa quota Amazon = stesse code e stesso ritmo
     const st = this.stato(account); st.ultimoUso = this.o.orologio.now();
     const coda = st.code[priorita];
     if (coda.length >= this.o.limiteCoda[priorita]) {
@@ -97,6 +119,8 @@ export class GestoreAmazon {
         if (i >= 0) { st.code[priorita].splice(i, 1); this.m(account, priorita).scadute++; rifiuta(new ErroreGestore('attesa-scaduta', `attesa oltre ${this.o.attesaMaxMs[priorita]} ms (${priorita})`)); }
       }, this.o.attesaMaxMs[priorita]);
       coda.push(l);
+      // in attesa solo per una pausa dei livelli bassi o per il TPD: un lavoro che può partire subito non deve aspettare quel timer
+      if (st.timer !== undefined && st.timerBloccato) { this.o.orologio.clearTimeout(st.timer); st.timer = undefined; st.timerBloccato = false; }
       this.pianifica(account);
     });
   }
@@ -124,7 +148,7 @@ export class GestoreAmazon {
     let st = this.account.get(account);
     if (!st) {
       this.pulisci();
-      st = { code: { monitor: [], errore: [], manuale: [], recente: [], vecchio: [], fondo: [] }, inCorso: 0, prossimoSlot: 0, pausaFondoFino: 0, pausaTuttiFino: 0, consecutivi429: 0, slotDaUltimoAffamato: 0, ultimoUso: this.o.orologio.now() };
+      st = { code: { monitor: [], errore: [], manuale: [], recente: [], vecchio: [], fondo: [] }, inCorso: 0, prossimoSlot: 0, pausaFondoFino: 0, pausaTuttiFino: 0, consecutivi429: 0, slotDaUltimoAffamato: 0, ultimoUso: this.o.orologio.now(), zombie: 0, minuti: new Int32Array(1440), minutoBase: Math.floor(this.o.orologio.now() / 60_000) };
       this.account.set(account, st);
     }
     return st;
@@ -133,7 +157,7 @@ export class GestoreAmazon {
   private pulisci() {
     const ora = this.o.orologio.now();
     for (const [k, st] of this.account) {
-      const vuoto = st.inCorso === 0 && st.timer === undefined && PRIORITA.every(p => !st.code[p].length);
+      const vuoto = st.inCorso === 0 && st.zombie === 0 && st.timer === undefined && PRIORITA.every(p => !st.code[p].length) && (!this.tpd(k) || this.usatiOggi(st) === 0);
       if (vuoto && (ora - st.ultimoUso > 3600_000 || this.account.size >= GestoreAmazon.MAX_ACCOUNT)) {
         this.account.delete(k); for (const p of PRIORITA) this.metr.delete(`${k}·${p}`);
       }
@@ -145,13 +169,29 @@ export class GestoreAmazon {
     if (!m) { m = { inviate: 0, ok: 0, r429: 0, errori: 0, scartate: 0, scadute: 0, attese: [] }; this.metr.set(k, m); }
     return m;
   }
-  private intervallo(account: string) { return 1000 / (this.o.tpsPerAccount?.[account] ?? this.o.tpsPredefinito); }
+  private tpd(account: string) { return this.o.tpdPerAccount?.[account] ?? this.o.tpdPredefinito; }
+  private allinea(st: StatoAccount, ora: number) {
+    const m = Math.floor(ora / 60_000); const passati = m - st.minutoBase;
+    if (passati <= 0) return;
+    if (passati >= 1440) st.minuti.fill(0); else for (let i = 1; i <= passati; i++) st.minuti[(st.minutoBase + i) % 1440] = 0;
+    st.minutoBase = m;
+  }
+  private contaInvio(st: StatoAccount, ora: number) { this.allinea(st, ora); st.minuti[st.minutoBase % 1440]++; }
+  /** Invii nelle ultime 24 h (finestra mobile). */
+  private usatiOggi(st: StatoAccount) { this.allinea(st, this.o.orologio.now()); let n = 0; for (let i = 0; i < 1440; i++) n += st.minuti[i]; return n; }
+  /** Invii nelle ultime 24 h per account o gruppo di quota (metriche). */
+  usati24h(account: string) { const st = this.account.get(this.o.gruppoQuota(account)); return st ? this.usatiOggi(st) : 0; }
+    private intervallo(account: string) { return 1000 / (this.o.tpsPerAccount?.[account] ?? this.o.tpsPredefinito); }
 
   // Sceglie il prossimo lavoro: sempre la priorità più alta disponibile; ma se una richiesta meno importante aspetta da più di
   // invecchiamentoMs ("affamata") riceve uno slot ogni quotaAffamati, così nessuna attesa è infinita e il Monitor mantiene
   // comunque almeno (quota−1)/quota delle chiamate anche sotto sovraccarico.
-  private scegli(st: StatoAccount, ora: number): Lavoro | null {
-    const disponibili = PRIORITA.filter(p => st.code[p].length && !(CEDONO.includes(p) && ora < st.pausaFondoFino));
+  private scegli(st: StatoAccount, ora: number, account: string): Lavoro | null {
+    // TPD: oltre (1 - riserva) del limite giornaliero solo Monitor, errori di prezzo e ricerca manuale; al 100% nessuno.
+    const tpd = this.tpd(account); const usati = tpd ? this.usatiOggi(st) : 0;
+    if (tpd && usati >= tpd) return null;
+    const soloRiserva = !!tpd && usati >= tpd * (1 - this.o.riservaTpd);
+    const disponibili = PRIORITA.filter(p => st.code[p].length && !(CEDONO.includes(p) && (ora < st.pausaFondoFino || soloRiserva)));
     if (!disponibili.length) return null;
     const migliore = st.code[disponibili[0]][0];
     if (st.slotDaUltimoAffamato >= this.o.quotaAffamati - 1) {
@@ -168,18 +208,24 @@ export class GestoreAmazon {
     if (st.timer !== undefined) return;
     const ora = this.o.orologio.now();
     if (st.inCorso >= this.o.maxInCorsoPerAccount) return;
+    if (st.zombie >= this.o.maxZombiePerAccount) return;   // richieste scadute ancora vive: nessun accumulo (riparte quando terminano)
     if (!PRIORITA.some(p => st.code[p].length)) return;   // nessun lavoro: nessun timer inutile
     const pronto = Math.max(st.prossimoSlot, st.pausaTuttiFino, this.o.tpsGlobale ? this.prossimoGlobale : 0);
     if (pronto > ora) { st.timer = this.o.orologio.setTimeout(() => { st.timer = undefined; this.pianifica(account); }, pronto - ora); return; }
-    const l = this.scegli(st, ora);
+    const l = this.scegli(st, ora, account);
     if (!l) {
-      // tutto in pausa (solo livelli che cedono il posto): riprova alla fine della pausa
-      if (this.inCoda(account) && st.pausaFondoFino > ora) st.timer = this.o.orologio.setTimeout(() => { st.timer = undefined; this.pianifica(account); }, st.pausaFondoFino - ora);
+      // tutto in pausa (livelli che cedono il posto) o TPD esaurito: riprova alla fine della pausa / al minuto successivo
+      if (this.inCoda(account)) {
+        const quando = st.pausaFondoFino > ora ? st.pausaFondoFino - ora : 60_000 - (ora % 60_000);
+        st.timerBloccato = true;
+        st.timer = this.o.orologio.setTimeout(() => { st.timer = undefined; st.timerBloccato = false; this.pianifica(account); }, quando);
+      }
       return;
     }
     st.code[l.priorita].shift();
     this.o.orologio.clearTimeout(l.timerAttesa);
     st.prossimoSlot = ora + this.intervallo(account);
+    this.contaInvio(st, ora);
     if (this.o.tpsGlobale) this.prossimoGlobale = ora + 1000 / this.o.tpsGlobale;
     st.inCorso++;
     this.avvia(st, l, ora);
@@ -210,11 +256,20 @@ export class GestoreAmazon {
       l.rifiuta(timeout ? new ErroreGestore('timeout', `timeout dopo ${this.o.timeoutMs} ms`) : e);
       this.pianifica(l.account);
     };
-    const tmo = this.o.orologio.setTimeout(() => { ctrl.abort(new Error('timeout')); if (chiudi()) errore(null, true); }, this.o.timeoutMs);
+    let tmoZombie: unknown;
+    const fineZombie = () => { if (!l.scadutoInCorso) return; l.scadutoInCorso = false; this.o.orologio.clearTimeout(tmoZombie); st.zombie--; this.pianifica(l.account); };
+    const tmo = this.o.orologio.setTimeout(() => {
+      ctrl.abort(new Error('timeout'));
+      if (!chiudi()) return;
+      // la richiesta può essere ancora davvero in corso (fn che ignora il segnale): conta come "zombie" finché non termina
+      l.scadutoInCorso = true; st.zombie++;
+      tmoZombie = this.o.orologio.setTimeout(fineZombie, this.o.zombieMaxMs);
+      errore(null, true);
+    }, this.o.timeoutMs);
     let esito: Promise<EsitoChiamata>;
     try { esito = l.fn(ctrl.signal); } catch (e) { esito = Promise.reject(e); }
     esito.then(r => {
-      if (!chiudi()) return;
+      if (!chiudi()) { fineZombie(); return; }
       if (r.status === 429) {
         mm.r429++; st.consecutivi429++;
         // Retry-After se presente, altrimenti 1 s × 2^(n−1) (max 60 s) con variazione casuale ±50%
@@ -234,6 +289,6 @@ export class GestoreAmazon {
         l.risolvi(r);
       }
       this.pianifica(l.account);
-    }, e => { if (chiudi()) errore(e, ctrl.signal.aborted); });
+    }, e => { if (chiudi()) errore(e, ctrl.signal.aborted); else fineZombie(); });
   }
 }
