@@ -170,16 +170,22 @@ export async function eliminaCanale(db: Db, profileId: string, channelId: string
   return db.begin(async (tx: Db) => {
     await tx`SELECT pg_advisory_xact_lock(hashtext(${chiaveLock(root)}))`;
     const righe: Record<string, number> = {};
-    const [row] = await tx`SELECT data FROM settings WHERE user_id = ${profileId} FOR UPDATE`;
-    if (!row) return { trovato: false, righe };
-    const cfg = leggi(row.data);
-    cfg.channels = (Array.isArray(cfg.channels) ? cfg.channels : []).filter((c: string) => String(c) !== channelId);
-    let profiloEliminato = false;
-    if (profileId.includes(':') && cfg.channels.length === 0) {
-      await tx`DELETE FROM settings WHERE user_id = ${profileId}`; profiloEliminato = true;
-    } else {
-      await tx`UPDATE settings SET data = ${tx.json(cfg)}, updated_at = NOW() WHERE user_id = ${profileId}`;
+    // Riga bloccata (FOR UPDATE) e scrittura comunque condizionata al valore letto: nessuna modifica contemporanea persa
+    // (stessa regola delle altre operazioni admin). Se cambia nel frattempo si rilegge (max 5 volte).
+    let profiloEliminato = false, scritto = false;
+    for (let tentativo = 0; tentativo < 5 && !scritto; tentativo++) {
+      const [row] = await tx`SELECT data FROM settings WHERE user_id = ${profileId} FOR UPDATE`;
+      if (!row) return { trovato: false, righe };
+      const originale = row.data;                                   // valore letto: usato solo per il confronto
+      const cfg = JSON.parse(JSON.stringify(leggi(row.data)));      // copia: non modificare il valore di confronto
+      cfg.channels = (Array.isArray(cfg.channels) ? cfg.channels : []).filter((c: string) => String(c) !== channelId);
+      if (profileId.includes(':') && cfg.channels.length === 0) {
+        scritto = (await tx`DELETE FROM settings WHERE user_id = ${profileId} AND data = ${tx.json(originale)} RETURNING 1`).length > 0; profiloEliminato = scritto;
+      } else {
+        scritto = (await tx`UPDATE settings SET data = ${tx.json(cfg)}, updated_at = NOW() WHERE user_id = ${profileId} AND data = ${tx.json(originale)} RETURNING user_id`).length > 0;
+      }
     }
+    if (!scritto) throw new Error('impostazioni modificate di continuo durante l\'eliminazione: riprova');
     if (K !== profileId) righe.settings = (await tx`DELETE FROM settings WHERE user_id = ${K} RETURNING 1`).length;
     // ancora configurato altrove (stesso canale in un altro profilo dello stesso utente)? → dati condivisi, ci si ferma qui
     if (await canaleConfigurato(tx, root, channelId)) return { trovato: true, condiviso: true, profiloEliminato, righe };
