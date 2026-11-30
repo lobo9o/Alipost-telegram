@@ -2414,7 +2414,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
             AND next_check_at IS NULL AND NOT COALESCE(terminata, false) AND platform <> 'aliexpress'
             AND (NOT COALESCE(is_multi, false) OR custom_text ILIKE '%ERRORE%') LIMIT 500)`.catch(() => {});
         toCheck = secondaryPattern
-          ? await prendiDovuti(sql, userId, APPROVATA, sql`TRUE` /* + filtroPostConfigurati quando unito a fix/canali-rimossi */, selectCols).catch(() => [])
+          ? await prendiDovuti(sql, userId, APPROVATA, filtroPostConfigurati(sql, userId), selectCols).catch(() => [])
           : await sql`WITH d AS (SELECT id AS dovuto_id FROM published_posts WHERE user_id = ${userId} AND NOT COALESCE(terminata, false)
                 AND next_check_at IS NOT NULL AND next_check_at <= now() ORDER BY next_check_at LIMIT ${APPROVATA.budgetPerCiclo} FOR UPDATE SKIP LOCKED)
               UPDATE published_posts SET next_check_at = now() + ${APPROVATA.leaseMin + ' minutes'}::interval, last_checked_at = now()
