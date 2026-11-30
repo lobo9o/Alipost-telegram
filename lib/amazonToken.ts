@@ -229,9 +229,17 @@ export async function creatorsFetch(
 //    1) AMAZON_TOKEN_CACHE=on  2) AMAZON_GESTORE=on  3) AMAZON_RAGGRUPPA=on (efficace solo con il gestore attivo)
 //    4) PREZZI_FREQUENZA_ADATTIVA=on. Ognuno si spegne da solo senza toccare gli altri.
 const acceso = (v: string | undefined) => ['on', '1', 'true', 'si', 'sì'].includes(String(v ?? '').trim().toLowerCase());
-export const cacheTokenAttiva = () => acceso(process.env.AMAZON_TOKEN_CACHE);
 let _gestore: GestoreAmazon | null = null;
 export const gestoreAttivo = () => acceso(process.env.AMAZON_GESTORE);
+// La cache dei token toglie la pausa implicita della richiesta del token: senza gestore le chiamate diventano più fitte e i
+// 429 aumentano (simulazione: 684 → 1.118 al giorno). Per questo è efficace solo con il gestore attivo.
+let avvisoCache = false;
+export const cacheTokenAttiva = () => {
+  if (!acceso(process.env.AMAZON_TOKEN_CACHE)) return false;
+  if (gestoreAttivo()) return true;
+  if (!avvisoCache) { avvisoCache = true; console.warn('[amazon] AMAZON_TOKEN_CACHE ignorato: richiede AMAZON_GESTORE=on'); }
+  return false;
+};
 const jsonEnv = (v: string | undefined) => { try { return v ? JSON.parse(v) : undefined; } catch { console.warn('[amazon] configurazione JSON non valida, ignorata'); return undefined; } };
 export function gestore(): GestoreAmazon {
   if (!_gestore) {
