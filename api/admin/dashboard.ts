@@ -1,6 +1,7 @@
 import { safeEqual } from '../_utils.js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
+import { eliminaCanale } from '../../lib/canaliConfigurati.js';
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 
@@ -401,10 +402,14 @@ async function deleteUser(rootId){
 
 /* ── Remove channel ──────────────────────────── */
 async function removeChannel(profileId, channelId, channelName){
-  if(!confirm(\`Rimuovere il canale "\${channelName}" dalle impostazioni?\`)) return;
-  const r = await api('delete_channel', { profileId, channelId });
-  if(r?.ok){ showToast('Canale rimosso'); loadData(); }
-  else showToast('Errore', true);
+  // Eliminazione DEFINITIVA (il pulsante OFF invece sospende soltanto, senza cancellare nulla)
+  if(!confirm(\`ELIMINAZIONE DEFINITIVA del canale "\${channelName}" (\${channelId}).\\n\\nVerranno cancellati: impostazioni del canale, bozze e coda, post salvati, cache offerte, emoji, tag, template e layout dedicati, associazioni Monitor, quiz e registrazioni dei post (stop ai controlli prezzi).\\nRestano: messaggi su Telegram, storico prezzi, profilo principale, sessioni e dati condivisi.\\n\\nPer sospendere il canale usa OFF. Continuare?\`)) return;
+  const scritto = prompt(\`Per confermare scrivi l'ID del canale: \${channelId}\`);
+  if(scritto === null) return;
+  if(scritto.trim() !== channelId){ showToast('ID non corrispondente: nessuna modifica', true); return; }
+  const r = await api('delete_channel', { profileId, channelId, conferma: scritto.trim() });
+  if(r?.ok){ showToast(r.condiviso ? 'Canale tolto dal profilo (ancora usato da un altro profilo: dati conservati)' : 'Canale eliminato definitivamente'); loadData(); }
+  else showToast(r?.error || 'Errore', true);
 }
 
 /* ── Settings modal ──────────────────────────── */
@@ -640,18 +645,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const profileId = String(body.profileId ?? '');
       const channelId = String(body.channelId ?? '');
       if (!profileId || !channelId) { res.status(400).json({ error: 'profileId/channelId mancanti' }); return; }
-      const result = await updateSettingsSafely(profileId, cfg => {
-        cfg.channels = ((cfg.channels as string[]) || []).filter((c: string) => c !== channelId);
-        return cfg;
-      });
-      if (!result.found) { res.status(404).json({ error: 'Profilo non trovato' }); return; }
-      if (result.conflict) { res.status(409).json({ error: 'Profilo modificato nello stesso momento, riprova' }); return; }
-      // If secondary profile has no channels left, delete it
-      // (solo se nessuno l'ha modificato dopo la rimozione del canale)
-      if (profileId.includes(':') && result.cfg.channels.length === 0) {
-        await sql`DELETE FROM settings WHERE user_id = ${profileId} AND data = ${sql.json(result.cfg)}`;
-      }
-      res.json({ ok: true });
+      // conferma esplicita: l'ID del canale riscritto dall'amministratore
+      if (String(body.conferma ?? '') !== channelId) { res.status(400).json({ error: 'Conferma mancante: riscrivi l\'ID del canale' }); return; }
+      const esito = await eliminaCanale(sql, profileId, channelId);
+      if (!esito.trovato) { res.status(404).json({ error: 'Profilo non trovato' }); return; }
+      console.log(`[admin] canale ${channelId} eliminato da ${profileId}: ${esito.condiviso ? 'ancora configurato altrove, dati conservati' : JSON.stringify(esito.righe)}`);
+      // il Monitor smette subito di ascoltare per quel canale (le richieste già partite si fermano al controllo del canale)
+      try { const { reloadUser } = await import('../tg-monitor/worker.js'); reloadUser(profileId.split(':')[0]); } catch {}
+      res.json({ ok: true, condiviso: !!esito.condiviso, righe: esito.righe });
       return;
     }
 
