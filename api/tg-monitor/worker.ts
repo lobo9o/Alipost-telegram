@@ -735,13 +735,24 @@ async function fetchProduct(userId: string, url: string, headers: Record<string,
   const platform: 'amazon' | 'aliexpress' = url.toLowerCase().includes('aliexpress') ? 'aliexpress' : 'amazon';
   console.log(`[tg-monitor] ${userId} — elaboro: ${url}`);
 
-  const productRes = await fetch(
-    `http://localhost:${serverPort}/api/product`,
-    { method: 'POST', headers, body: JSON.stringify({ platform, url }), redirect: 'error' }
-  );
+  let productRes: Response;
+  try {
+    productRes = await fetch(
+      `http://localhost:${serverPort}/api/product`,
+      { method: 'POST', headers, body: JSON.stringify({ platform, url }), redirect: 'error' }
+    );
+  } catch (e: any) {
+    console.warn(`[tg-monitor] /api/product non raggiungibile (temporaneo) per ${url}: ${e?.message}`);
+    return { _rateLimited: true, _temporaneo: 'rete' };
+  }
   if (productRes.status === 429) {
     console.warn(`[tg-monitor] /api/product rate-limited (429) per ${url}`);
     return { _rateLimited: true };
+  }
+  // 5xx: errore temporaneo (Amazon/AliExpress o server) → si riprova come per il 429; 4xx e prodotto assente: definitivi
+  if (productRes.status >= 500) {
+    console.warn(`[tg-monitor] /api/product ${productRes.status} (temporaneo) per ${url}`);
+    return { _rateLimited: true, _temporaneo: productRes.status };
   }
   if (!productRes.ok) {
     console.warn(`[tg-monitor] /api/product ${productRes.status} per ${url}`);
@@ -759,7 +770,13 @@ async function fetchProduct(userId: string, url: string, headers: Record<string,
   return { ...product, _platform: actualPlatform };
 }
 
-async function processMessage(userId: string, urls: string[], autoPublish = false, messageText = '', destChannel: string | null = null, forceErrore = false, platformFilter = 'all') {
+// Nuovi tentativi del Monitor (30/11). Valori in ms; sovrascrivibili solo per i test (variabili d'ambiente non usate in produzione).
+const RIPROVE_COMPLETE = (process.env.MONITOR_RIPROVE_COMPLETE ?? '60000,120000,240000').split(',').map(Number).filter(n => n >= 0);
+const RIPROVE_PARZIALI = (process.env.MONITOR_RIPROVE_PARZIALI ?? '20000,40000').split(',').map(Number).filter(n => n >= 0);
+/** 'pubblica' (predefinito = comportamento attuale) oppure 'rinuncia' (alternativa disattivata, in attesa di decisione). */
+const MULTI_INCOMPLETO = process.env.MONITOR_MULTI_INCOMPLETO === 'rinuncia' ? 'rinuncia' : 'pubblica';
+
+async function processMessage(userId: string, urls: string[], autoPublish = false, messageText = '', destChannel: string | null = null, forceErrore = false, platformFilter = 'all', tentativo = 0) {
   // ── Dedup URL-level ATOMICO (prima di qualsiasi await) ────────────────────
   // Node.js è single-thread: nessun await → nessuna race condition tra push+poll.
   // Due chiamate concorrenti con la stessa URL arrivano qui in sequenza; la seconda
@@ -814,21 +831,44 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
   const { getLayoutAndKeyboard, templateId } = await getUserLayouts(profileId);
   console.log(`[tg-monitor] ${profileId} — templateId=${templateId || '(nessuno)'}`);
   // Processa tutti i link in parallelo — mantiene _urlIdx per abbinare coupon per sezione
-  const rawProductsRaw = await Promise.all(urls.map(async (u, urlIdx) => {
+  const rawProductsRaw: any[] = await Promise.all(urls.map(async (u, urlIdx) => {
     const p = await fetchProduct(profileId, u, headers);
     return p ? { ...p, _urlIdx: urlIdx } : null;
   }));
-  const isRateLimited = rawProductsRaw.some((p: any) => p?._rateLimited);
+  // Risposta parziale (multi): si riprovano SOLO i link con errore temporaneo (429, 5xx, rete), al massimo
+  // RIPROVE_PARZIALI volte, conservando i prodotti già recuperati. Errori definitivi (4xx, prodotto assente) non si riprovano.
+  const haRecuperati = () => rawProductsRaw.some((p: any) => p && !p._rateLimited);
+  for (let r = 0; r < RIPROVE_PARZIALI.length && haRecuperati() && rawProductsRaw.some((p: any) => p?._rateLimited); r++) {
+    const daRiprovare = rawProductsRaw.map((p, i) => (p?._rateLimited ? i : -1)).filter(i => i >= 0);
+    console.warn(`[tg-monitor] ${profileId} — ${daRiprovare.length}/${urls.length} link con errore temporaneo: nuovo tentativo ${r + 1}/${RIPROVE_PARZIALI.length} tra ${RIPROVE_PARZIALI[r] / 1000}s (prodotti già recuperati conservati)`);
+    await new Promise(res => setTimeout(res, RIPROVE_PARZIALI[r]));
+    await Promise.all(daRiprovare.map(async i => { const p = await fetchProduct(profileId, urls[i], headers); rawProductsRaw[i] = p ? { ...p, _urlIdx: i } : null; }));
+  }
+  const persiTemporanei = rawProductsRaw.filter((p: any) => p?._rateLimited).length;
+  const isRateLimited = persiTemporanei > 0;
   const rawProducts = rawProductsRaw.filter((p: any) => p && !p._rateLimited);
   if (!rawProducts.length) {
     if (isRateLimited) {
-      // Rimuovi dal dedup in modo che il retry possa passare
+      if (tentativo + 1 >= RIPROVE_COMPLETE.length + 1) {
+        console.warn(`[tg-monitor] ${profileId} — errori temporanei anche dopo ${tentativo} nuovi tentativi: messaggio abbandonato (${urlKey.slice(0, 80)})`);
+        return;
+      }
+      const attesa = RIPROVE_COMPLETE[tentativo];
+      // Rimuovi dal dedup in modo che il retry possa passare; il retry conserva TUTTI i parametri del canale
       urlSeen.delete(urlDedupKey);
-      console.warn(`[tg-monitor] ${profileId} — Creators API rate limited, retry in 60s per: ${urlKey.slice(0, 80)}`);
-      setTimeout(() => processMessage(userId, urls, autoPublish, messageText, destChannel)
-        .catch(e => console.error('[tg-monitor] errore retry rate-limit:', e.message)), 60_000);
+      console.warn(`[tg-monitor] ${profileId} — Creators API rate limited, retry ${tentativo + 1}/${RIPROVE_COMPLETE.length} in ${attesa / 1000}s per: ${urlKey.slice(0, 80)}`);
+      setTimeout(() => processMessage(userId, urls, autoPublish, messageText, destChannel, forceErrore, platformFilter, tentativo + 1)
+        .catch(e => console.error('[tg-monitor] errore retry rate-limit:', e.message)), attesa);
     }
     return;
+  }
+  if (persiTemporanei > 0) {
+    if (MULTI_INCOMPLETO === 'rinuncia') {
+      console.warn(`[tg-monitor] ${profileId} — ${persiTemporanei} prodotti non recuperabili (errori temporanei): messaggio non pubblicato (MONITOR_MULTI_INCOMPLETO=rinuncia)`);
+      return;
+    }
+    // comportamento di produzione conservato: si pubblica con i prodotti recuperati (decisione funzionale in sospeso)
+    console.warn(`[tg-monitor] ${profileId} — ${persiTemporanei} prodotti non recuperati dopo i nuovi tentativi: pubblicazione con ${rawProducts.length} prodotti (comportamento attuale)`);
   }
 
   // Deduplica per productId/ASIN: due URL diversi (es. amzlink.to + amazon.it/dp/ con ref= differente)
@@ -1054,3 +1094,6 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
     console.log(`[tg-monitor] ${userId} — ✅ ${isMulti ? 'multiplo' : 'singolo'} in coda: "${titles}"`);
   }
 }
+
+/** Solo per i test: elaborazione di un messaggio come la farebbe il Monitor. */
+export const _processMessage = processMessage;
