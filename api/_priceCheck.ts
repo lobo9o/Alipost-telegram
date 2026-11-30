@@ -47,7 +47,7 @@ async function getAmazonToken(credentialId: string, credentialSecret: string, ve
   return data.access_token;
 }
 
-async function fetchAmazonPrice(asin: string, credentialId: string, credentialSecret: string, partnerTag: string, version: string, marketplaceCode: string): Promise<number | null> {
+async function fetchAmazonPrice(asin: string, credentialId: string, credentialSecret: string, partnerTag: string, version: string, marketplaceCode: string, segnalaErroriApi = false): Promise<number | null> {
   const domain = MARKETPLACE_DOMAINS[marketplaceCode] ?? 'www.amazon.it';
   const token = await getAmazonToken(credentialId, credentialSecret, version);
   const res = await fetch('https://creatorsapi.amazon/catalog/v1/getItems', {
@@ -55,7 +55,8 @@ async function fetchAmazonPrice(asin: string, credentialId: string, credentialSe
     headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}`, 'x-marketplace': domain, 'User-Agent': 'creatorsapi-nodejs-sdk/1.2.0' },
     body: JSON.stringify({ itemIds: [asin], partnerTag, partnerType: 'associates', resources: ['offersV2.listings.price'] }),
   });
-  if (!res.ok) return null;
+  // Con segnalaErroriApi (solo price-watch) un errore dell'API (429, 5xx, …) non è "prezzo assente": eccezione → nessuna decisione
+  if (!res.ok) { if (segnalaErroriApi) throw new Error(`Creators API ${res.status}`); return null; }
   const data = await res.json() as any;
   const items = (data?.itemsResult?.items ?? data?.ItemsResult?.Items) as any[];
   const listings = items?.[0]?.offersV2?.listings;
@@ -102,6 +103,8 @@ export interface PriceCheckResult {
   valid: boolean;
   reason?: string;
   currentPrice?: number;
+  /** true = prezzo non verificabile (errore API, timeout): nessuna decisione possibile. */
+  nonVerificato?: boolean;
 }
 
 // Soglia: se il prezzo attuale supera il prezzo scontato di più dell'8%, l'offerta è scaduta
@@ -111,6 +114,7 @@ const PRICE_TOLERANCE = 0.08;
 export async function checkPostPrice(
   post: Record<string, any>,
   cfg: Record<string, any>,
+  opts: { segnalaErroriApi?: boolean } = {},
 ): Promise<PriceCheckResult> {
   const storedPrice  = Number(post.discountedPrice);
   const originalPrice = Number(post.originalPrice ?? 0);
@@ -130,7 +134,7 @@ export async function checkPostPrice(
       if (!credentialId || !credentialSecret || !apiTag) return { valid: true };
 
       currentPrice = await withTimeout(
-        fetchAmazonPrice(post.productId, credentialId, credentialSecret, apiTag, version, marketplaceCode),
+        fetchAmazonPrice(post.productId, credentialId, credentialSecret, apiTag, version, marketplaceCode, !!opts.segnalaErroriApi),
         10_000,
       );
 
@@ -237,6 +241,6 @@ export async function checkPostPrice(
   } catch (e) {
     // Timeout o errore API → pubblica comunque (fail open)
     console.warn('[priceCheck] errore, skip check:', e instanceof Error ? e.message : e);
-    return { valid: true };
+    return { valid: true, nonVerificato: true };
   }
 }
