@@ -204,12 +204,13 @@ export async function eliminaCanale(db: Db, profileId: string, channelId: string
     const righe: Record<string, number> = {};
     // Riga bloccata (FOR UPDATE) e scrittura comunque condizionata al valore letto: nessuna modifica contemporanea persa
     // (stessa regola delle altre operazioni admin). Se cambia nel frattempo si rilegge (max 5 volte).
-    let profiloEliminato = false, scritto = false;
+    let profiloEliminato = false, scritto = false, eraNellElenco = false;
     for (let tentativo = 0; tentativo < 5 && !scritto; tentativo++) {
       const [row] = await tx`SELECT data FROM settings WHERE user_id = ${profileId} FOR UPDATE`;
       if (!row) return { trovato: false, righe };
       const originale = row.data;                                   // valore letto: usato solo per il confronto
       const cfg = JSON.parse(JSON.stringify(leggi(row.data)));      // copia: non modificare il valore di confronto
+      eraNellElenco = (Array.isArray(cfg.channels) ? cfg.channels : []).some((c: string) => String(c) === channelId);
       cfg.channels = (Array.isArray(cfg.channels) ? cfg.channels : []).filter((c: string) => String(c) !== channelId);
       if (profileId.includes(':') && cfg.channels.length === 0) {
         scritto = (await tx`DELETE FROM settings WHERE user_id = ${profileId} AND data = ${tx.json(originale)} RETURNING 1`).length > 0; profiloEliminato = scritto;
@@ -219,11 +220,12 @@ export async function eliminaCanale(db: Db, profileId: string, channelId: string
     }
     if (!scritto) throw new Error('impostazioni modificate di continuo durante l\'eliminazione: riprova');
     if (K !== profileId) righe.settings = (await tx`DELETE FROM settings WHERE user_id = ${K} RETURNING 1`).length;
+    const eraConfigurato = eraNellElenco || (righe.settings ?? 0) > 0 || profileId === K;
 
     // ancora configurato altrove (stesso canale in un altro profilo dello stesso utente)? → dati condivisi, ci si ferma qui
     if (await canaleConfigurato(tx, root, channelId)) return { trovato: true, condiviso: true, profiloEliminato, righe };
-    // (solo se il canale non è più configurato altrove) segno persistente dell'eliminazione nel profilo principale (campo amministrativo: un salvataggio dell'utente non lo toglie)
-    await tx`UPDATE settings SET data = jsonb_set(
+    // (solo se il canale era davvero configurato e non lo è più altrove) segno persistente dell'eliminazione nel profilo principale (campo amministrativo: un salvataggio dell'utente non lo toglie)
+    if (eraConfigurato) await tx`UPDATE settings SET data = jsonb_set(
         CASE WHEN jsonb_typeof(data) = 'object' THEN data ELSE '{}'::jsonb END,
         '{canaliEliminati}',
         COALESCE(CASE WHEN jsonb_typeof(data) = 'object' THEN data -> 'canaliEliminati' END, '{}'::jsonb) || jsonb_build_object(${channelId}::text, now()::text),
