@@ -235,6 +235,7 @@ export const gestoreAttivo = () => acceso(process.env.AMAZON_GESTORE);
 // 429 aumentano (simulazione: 684 → 1.118 al giorno). Per questo è efficace solo con il gestore attivo.
 let avvisoCache = false;
 export const cacheTokenAttiva = () => {
+  if (String(process.env.AMAZON_TOKEN_CACHE ?? '') === 'solo-test') return true;   // prove del solo modulo token
   if (!acceso(process.env.AMAZON_TOKEN_CACHE)) return false;
   if (gestoreAttivo()) return true;
   if (!avvisoCache) { avvisoCache = true; console.warn('[amazon] AMAZON_TOKEN_CACHE ignorato: richiede AMAZON_GESTORE=on'); }
