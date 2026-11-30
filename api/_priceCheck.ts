@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { parsePriceText } from '../lib/parsePrice.js';
 import type { AmazonCreds } from '../lib/amazonCreds.js';
-import { getCreatorsToken, creatorsFetch, LEGACY_PACING_MS, fingerprint } from '../lib/amazonToken.js';
+import { getCreatorsToken, creatorsFetch, LEGACY_PACING_MS, fingerprint, gestoreAttivo } from '../lib/amazonToken.js';
 import { controllaPrezzi, type AccountAmazon, type EsitoPrezzo, type StatoPrezzo } from '../lib/prezziRaggruppati.js';
 import type { PrioritaRichiesta } from '../lib/amazonGestore.js';
 
@@ -77,10 +77,10 @@ async function fetchAliPrice(productId: string, appKey: string, appSecret: strin
 
 export interface PriceCheckResult {
   valid: boolean;
+  /** true = prezzo non verificabile (429, 500, timeout, errore di rete): nessuna decisione, nessun ripiego. */
+  nonVerificato?: boolean;
   reason?: string;
   currentPrice?: number;
-  /** true = prezzo non verificabile (errore API, timeout): nessuna decisione possibile. */
-  nonVerificato?: boolean;
 }
 
 // Soglia: se il prezzo attuale supera il prezzo scontato di più dell'8%, l'offerta è scaduta
@@ -247,7 +247,8 @@ export async function checkPostPrice(
 }
 
 // ── Controlli raggruppati: fino a 10 ASIN per GetItems, solo richieste dello stesso account (lib/prezziRaggruppati.ts) ──
-export const raggruppamentoAttivo = () => String(process.env.AMAZON_RAGGRUPPA ?? 'on').toLowerCase() !== 'off';
+// Spento per impostazione predefinita; efficace solo con il gestore attivo (senza gestore le richieste più fitte aumentano i 429)
+export const raggruppamentoAttivo = () => ['on', '1', 'true'].includes(String(process.env.AMAZON_RAGGRUPPA ?? '').toLowerCase()) && gestoreAttivo();
 
 export async function prezziRaggruppatiAmazon(
   posts: { id: string; productId: string }[], creds: AmazonCreds, priorita: PrioritaRichiesta,

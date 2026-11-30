@@ -12,7 +12,7 @@
 // distinguere gli account si usa un'impronta (sha256 del client id, 8 caratteri).
 
 import crypto from 'crypto';
-import { GestoreAmazon, type PrioritaRichiesta } from './amazonGestore.js';
+import { GestoreAmazon, leggiRetryAfter, type PrioritaRichiesta } from './amazonGestore.js';
 import { prioritaCorrente } from './amazonContesto.js';
 import { upstreamDetail } from './redact.js';
 
@@ -176,6 +176,8 @@ async function entryFor(c: Cred, opts: { forceRefresh?: boolean; rifiutato?: str
 
 /** Token valido per la credenziale (dalla cache se mancano più di 5 minuti alla scadenza). */
 export async function getCreatorsToken(credentialId: string, credentialSecret: string, version: string): Promise<string> {
+  // AMAZON_TOKEN_CACHE spento (predefinito, come la produzione attuale): un token nuovo a ogni richiesta.
+  if (!cacheTokenAttiva()) return (await entryFor({ credentialId, credentialSecret, version }, { forceRefresh: true })).token;
   return (await entryFor({ credentialId, credentialSecret, version })).token;
 }
 
@@ -209,27 +211,36 @@ export async function creatorsFetch(
   const account = (ownerKey ? cache.get(ownerKey)?.fp : undefined) ?? 'sconosc';
   let risposta: Response | null = null;
   await gestore().esegui(account, priorita, async signal => {
+    // nuovo tentativo dopo 429/5xx: la risposta precedente non serve più → corpo rilasciato (niente connessioni appese)
+    if (risposta) { const vecchia: Response = risposta; risposta = null; await vecchia.body?.cancel().catch(() => {}); }
     const r = await creatorsFetchDiretto(url, init, op, { signal });
     risposta = r;
     let retryAfterS: number | undefined;
     if (r.status === 429) {
-      const h = Number(r.headers.get('retry-after'));
-      if (Number.isFinite(h) && h > 0) retryAfterS = h;
-      else { const b = await r.clone().json().catch(() => null) as any; const v = Number(b?.retryAfterSeconds ?? b?.RetryAfterSeconds); if (Number.isFinite(v) && v > 0) retryAfterS = v; }
+      retryAfterS = leggiRetryAfter(r.headers.get('retry-after'));                      // secondi o data HTTP
+      if (retryAfterS == null) { const b = await r.clone().json().catch(() => null) as any; const v = Number(b?.retryAfterSeconds ?? b?.RetryAfterSeconds); if (Number.isFinite(v) && v > 0) retryAfterS = v; }
     }
     return { status: r.status, retryAfterS };
-  });
+  }).catch(async e => { if (risposta) await (risposta as Response).body?.cancel().catch(() => {}); throw e; });
   return risposta!;
 }
 
-// ── Gestore: attivo per impostazione predefinita; AMAZON_GESTORE=off torna al comportamento precedente (pausa fissa) ──
+// ── Interruttori: tutti SPENTI per impostazione predefinita (= produzione attuale). Attivazione progressiva consigliata:
+//    1) AMAZON_TOKEN_CACHE=on  2) AMAZON_GESTORE=on  3) AMAZON_RAGGRUPPA=on (efficace solo con il gestore attivo)
+//    4) PREZZI_FREQUENZA_ADATTIVA=on. Ognuno si spegne da solo senza toccare gli altri.
+const acceso = (v: string | undefined) => ['on', '1', 'true', 'si', 'sì'].includes(String(v ?? '').trim().toLowerCase());
+export const cacheTokenAttiva = () => acceso(process.env.AMAZON_TOKEN_CACHE);
 let _gestore: GestoreAmazon | null = null;
-export const gestoreAttivo = () => String(process.env.AMAZON_GESTORE ?? 'on').toLowerCase() !== 'off';
+export const gestoreAttivo = () => acceso(process.env.AMAZON_GESTORE);
+const jsonEnv = (v: string | undefined) => { try { return v ? JSON.parse(v) : undefined; } catch { console.warn('[amazon] configurazione JSON non valida, ignorata'); return undefined; } };
 export function gestore(): GestoreAmazon {
   if (!_gestore) {
-    let perAccount: Record<string, number> | undefined;
-    try { perAccount = process.env.AMAZON_TPS_PER_ACCOUNT ? JSON.parse(process.env.AMAZON_TPS_PER_ACCOUNT) : undefined; } catch { perAccount = undefined; }
+    const perAccount = jsonEnv(process.env.AMAZON_TPS_PER_ACCOUNT) as Record<string, number> | undefined;
+    const gruppi = (jsonEnv(process.env.AMAZON_QUOTA_GRUPPI) ?? {}) as Record<string, string>;   // { "impronta": "gruppo" }
     _gestore = new GestoreAmazon({
+      tpdPredefinito: Number(process.env.AMAZON_TPD) > 0 ? Number(process.env.AMAZON_TPD) : undefined,   // es. 8640 (iniziale documentato)
+      tpdPerAccount: jsonEnv(process.env.AMAZON_TPD_PER_ACCOUNT),
+      gruppoQuota: a => gruppi[a] ?? a,
       tpsPredefinito: Math.max(0.1, Number(process.env.AMAZON_TPS ?? 1) || 1),     // 1 TPS = limite iniziale documentato
       tpsPerAccount: perAccount,                                                   // { "impronta": tps } se noto
       tpsGlobale: Number(process.env.AMAZON_TPS_GLOBALE) > 0 ? Number(process.env.AMAZON_TPS_GLOBALE) : undefined,
@@ -272,6 +283,7 @@ async function creatorsFetchDiretto(
   if (res.status === 401 && entry) {
     opFor(fp, op).unauthorized++;
     statsFor(fp).authRefreshes++;
+    await res.body?.cancel().catch(() => {});   // risposta 401 scartata: corpo rilasciato prima di ripetere
     const fresh = await entryFor(entry.cred, { forceRefresh: true, rifiutato: entry.token }).catch(() => null);
     if (fresh) {
       try { res = await send(fresh.token); } catch (e) { opFor(fp, op).errors++; throw e; }

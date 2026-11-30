@@ -65,6 +65,8 @@ async function getCurrentPrice(post: any, cfg: Record<string, any>, amazonCreds:
   if (check === null || check.nonVerificato) return { price: null, unavailable: false, nonVerificato: true };
   // valid:false dalla PA API = prodotto non più disponibile → termina subito
   if (check?.valid === false) return { price: null, unavailable: true };
+  // Errore dell'API (429, 500, timeout): nessuna decisione e nessun ripiego sulla pagina; si riprova al prossimo giro
+  if (check?.nonVerificato || check === null) return { price: null, unavailable: false, nonVerificato: true };
   if (check?.currentPrice != null) return { price: check.currentPrice, unavailable: false };
 
   const mktCode = (cfg.amazon?.marketplace || 'IT').toUpperCase();
