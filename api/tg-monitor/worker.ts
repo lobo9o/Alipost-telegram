@@ -27,6 +27,29 @@ function injectEntityUrls(text: string, entities: any[] | undefined): string {
   return out;
 }
 
+// Errori di prezzo nel testo sorgente (C2, 30/11). Regole precedenti conservate; in più:
+//  · "errore" e "errori" (prima "errori?" riconosceva solo "errori" e "error", non "Errore di prezzo"),
+//  · separatori decorativi fra le parole (spazi, trattini, punti, asterischi, emoji),
+//  · frasi che lo negano esplicitamente ("non è un errore di prezzo", "nessun errore di prezzo") ignorate.
+const SEP = "[\\s\\-_.*·•|/\\\\~]*(?:\\p{Extended_Pictographic}|\\uFE0F|\\u200D|[\\s\\-_.*·•|/\\\\~])*";
+const ERR_PAROLA = `error[ei]`;
+const PRICE_ERROR_RE = new RegExp([
+  `${ERR_PAROLA}${SEP}(?:di|del|sul|nel)${SEP}prezzo`, `${ERR_PAROLA}${SEP}prezzo`, `altri${SEP}\\d*${SEP}${ERR_PAROLA}`,
+  `prezzo${SEP}errato`, `prezzo${SEP}sbagliato`, `prezzo${SEP}anomalo`, `anomalia${SEP}(?:di${SEP})?prezzo`,
+  `probabile${SEP}errore`, `possibile${SEP}errore`, `sembra${SEP}(?:un${SEP})?errore`, `forse${SEP}(?:un${SEP})?errore`, `potrebbe${SEP}essere${SEP}(?:un${SEP})?errore`,
+  `glitch${SEP}(?:di${SEP})?prezzo`, `prezzo${SEP}glitch`, `price${SEP}error`, `pricing${SEP}error`, `price${SEP}glitch`, `price${SEP}mistake`, `errore!`,
+].join('|'), 'giu');
+const NEGAZIONE_RE = /(?:\bnon\s+(?:è|e'|e’|sia|si\s+tratta\s+di|si\s+tratta|c'è|c’è)|\bnessun[oa]?|\bniente|\bnon\s+un|\bno\b|\bnot\s+an?|\bisn'?t\s+an?)\s*(?:\s+(?:un|uno|una|di|il|un'|alcun[oa]?))*\s*$/i;
+export function rilevaErrorePrezzo(testo: string): boolean {
+  const t = String(testo ?? '');
+  for (const m of t.matchAll(PRICE_ERROR_RE)) {
+    const prima = t.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0).replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, ' ');
+    if (!NEGAZIONE_RE.test(prima)) return true;
+  }
+  return false;
+}
+export const _regolaErroriPrecedente = '/errori?\\s+di\\s+prezzo|errori?\\s+del\\s+prezzo|errori?\\s+sul\\s+prezzo|errori?\\s+nel\\s+prezzo|errori?\\s+prezzo|altri\\s+\\d*\\s*errori?|prezzo\\s+errato|prezzo\\s+sbagliato|prezzo\\s+anomalo|anomalia\\s+(?:di\\s+)?prezzo|probabile\\s+errore|possibile\\s+errore|sembra\\s+(?:un\\s+)?errore|forse\\s+(?:un\\s+)?errore|potrebbe\\s+essere\\s+(?:un\\s+)?errore|glitch\\s+(?:di\\s+)?prezzo|prezzo\\s+glitch|price\\s+error|pricing\\s+error|price\\s+glitch|price\\s+mistake|errore!/i';
+
 function extractCouponFromText(text: string): { couponCode: string; textPrice: number; textOriginalPrice: number; textCountry: string } {
   // Coupon: "Coupon: ZSCADDR6" / "Coupon Sconto: SSIT12" / "✂️ Coupon➡️ H45Z8AJZ" / "codice: X" / "✂ ABCD1234"
   // I codici coupon Amazon reali contengono sempre almeno una cifra (SSIT12, H45Z8AJZ, ZSCADDR6).
@@ -880,8 +903,8 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
   }
 
   // Rileva errori di prezzo nel testo sorgente → imposta {custom}
-  const PRICE_ERROR_RE = /errori?\s+di\s+prezzo|errori?\s+del\s+prezzo|errori?\s+sul\s+prezzo|errori?\s+nel\s+prezzo|errori?\s+prezzo|altri\s+\d*\s*errori?|prezzo\s+errato|prezzo\s+sbagliato|prezzo\s+anomalo|anomalia\s+(?:di\s+)?prezzo|probabile\s+errore|possibile\s+errore|sembra\s+(?:un\s+)?errore|forse\s+(?:un\s+)?errore|potrebbe\s+essere\s+(?:un\s+)?errore|glitch\s+(?:di\s+)?prezzo|prezzo\s+glitch|price\s+error|pricing\s+error|price\s+glitch|price\s+mistake|errore!/i;
-  const detectedCustom = (forceErrore || PRICE_ERROR_RE.test(messageText)) ? '❌ERRORE DI PREZZO❌' : '';
+  // Riconoscimento errori di prezzo (C2): rilevaErrorePrezzo, livello modulo
+  const detectedCustom = (forceErrore || rilevaErrorePrezzo(messageText)) ? '❌ERRORE DI PREZZO❌' : '';
   if (detectedCustom) console.log(`[tg-monitor] ${profileId} — rilevato errore di prezzo${forceErrore ? ' (forzato dal canale)' : ' nel testo sorgente'}`);
 
   // Costruisce e salva ogni post
