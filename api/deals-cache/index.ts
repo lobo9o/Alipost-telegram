@@ -105,10 +105,17 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     const skippedBlocked = amazonAutoUsers.length - activeUsers.length;
     if (skippedBlocked) console.log(`[deals-cache] cron: ${skippedBlocked} profili esclusi (utente bloccato dall'admin)`);
     console.log(`[deals-cache] cron refresh avviato per ${activeUsers.length} utenti`);
-    for (const u of activeUsers) {
-      refreshUserCache(String(u.user_id)).catch((e: any) =>
-        console.error(`[deals-cache] cron error userId=${u.user_id}:`, e.message)
-      );
+    // Profili dello stesso utente principale (stesso account Amazon) in SEQUENZA: prima partivano tutti insieme
+    // (es. 30/11 17:00: principale e canale in parallelo → 88 risposte 429). Utenti diversi restano in parallelo.
+    const perRadice = new Map<string, string[]>();
+    for (const u of activeUsers) { const id = String(u.user_id); const r = id.split(':')[0]; perRadice.set(r, [...(perRadice.get(r) ?? []), id]); }
+    for (const [radice, profili] of perRadice) {
+      (async () => {
+        for (const id of profili) {
+          await refreshUserCache(id).catch((e: any) => console.error(`[deals-cache] cron error userId=${id}:`, e.message));
+        }
+      })().catch(() => {});
+      console.log(`[deals-cache] cron: ${profili.length} profili di ${radice} in sequenza`);
     }
     res.json({ ok: true, started: activeUsers.length });
     return;
