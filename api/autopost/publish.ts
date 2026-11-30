@@ -1123,6 +1123,32 @@ export function parseTemplateCfg(row: any): Record<string, any> | null {
   return cfg;
 }
 
+/**
+ * Ordine delle piattaforme per la ricerca automatica quando sono attive ENTRAMBE (C11, publishPattern dell'interfaccia):
+ *  "A:B" = A post Amazon poi B post AliExpress ("1:1" alterna); "amazon-only" / "ali-only" = una sola piattaforma.
+ * Il turno si ricava dalla sequenza degli ultimi post pubblicati del profilo (ciò che il canale mostra): si continua con la
+ * piattaforma dell'ultimo post finché non ha raggiunto la sua quota consecutiva, poi si passa all'altra. La seconda della lista
+ * è il ripiego se la prima non ha offerte valide (nessun ripiego per "amazon-only"/"ali-only").
+ */
+export async function ordineRicercaAutomatica(pattern: string, userId: string, ultimi?: string[]): Promise<readonly ('amazon' | 'ali')[]> {
+  if (pattern === 'amazon-only') return ['amazon'];
+  if (pattern === 'ali-only') return ['ali'];
+  const m = /^(\d+):(\d+)$/.exec(pattern) ?? ['', '1', '1'];
+  const quota = { amazon: Math.max(1, Number(m[1])), ali: Math.max(1, Number(m[2])) };
+  let seq = ultimi;
+  if (!seq) {
+    const righe = await sql`SELECT platform FROM published_posts WHERE user_id = ${userId} AND NOT COALESCE(is_multi, false)
+      ORDER BY published_at DESC LIMIT 12`.catch(() => [] as any[]);
+    seq = righe.map((r: any) => String(r.platform));
+  }
+  const piatt = (x: string) => (x === 'aliexpress' || x === 'ali' ? 'ali' : 'amazon') as 'amazon' | 'ali';
+  if (!seq.length) return ['amazon', 'ali'];
+  const ultima = piatt(seq[0]); let n = 0;
+  for (const x of seq) { if (piatt(x) === ultima) n++; else break; }
+  const altra = ultima === 'amazon' ? 'ali' : 'amazon';
+  return n < quota[ultima] ? [ultima, altra] : [altra, ultima];
+}
+
 export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) => {
   const soloControlli = String((req.query as any)?.soloControlli ?? '') === '1';
   // Solo i processi interni del server o una chiamata con CRON_SECRET
@@ -1188,7 +1214,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       .map((r: any) => String(r.user_id))
   );
 
-  for (const row of settingsRows) {
+  profili: for (const row of settingsRows) {
     const userId = row.user_id as string;
     const baseUserId = userId.includes(':') ? userId.split(':')[0] : userId;
     const rawData = row.data ?? {};
@@ -1341,304 +1367,317 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       break;
     }
 
-    // ── Auto-search AliExpress quando coda è vuota ────────────────────────────
-    if (!queueItem && cfg.dealSearch?.autoPublishAliexpress) {
-      const ds     = cfg.dealSearch?.ali ?? {};
-      const appKey = cfg.aliexpress?.appKey     || process.env.ALIEXPRESS_APP_KEY     || '';
-      const appSec = cfg.aliexpress?.appSecret  || process.env.ALIEXPRESS_APP_SECRET  || '';
-      const trackId = cfg.aliexpress?.trackingId || process.env.ALIEXPRESS_TRACKING_ID || '';
-      const country = (cfg.aliexpress?.targetCountry || 'IT').toUpperCase();
-      const { currency, language } = ALI_COUNTRY_MAP[country] ?? { currency: 'EUR', language: 'IT' };
+    // ── Ricerca automatica a coda vuota: ordine secondo "Schema alternanza pubblicazioni" (C11) ──────────
+    // Prima il server ignorava publishPattern: AliExpress veniva sempre provato per primo. Ora la piattaforma del turno
+    // dipende dalla sequenza degli ultimi post del profilo; se non trova offerte valide si prova l'altra (se attiva).
+    const ordineAuto = (!queueItem && cfg.dealSearch?.autoPublishAmazon && cfg.dealSearch?.autoPublishAliexpress)
+      ? await ordineRicercaAutomatica(String(cfg.dealSearch?.publishPattern ?? '1:1'), userId)
+      : (['ali', 'amazon'] as const);
+    for (const turno of ordineAuto) {
+      // ── Auto-search AliExpress quando coda è vuota ────────────────────────────
+      if (turno === 'ali' && !queueItem && cfg.dealSearch?.autoPublishAliexpress) {
+        const ds     = cfg.dealSearch?.ali ?? {};
+        const appKey = cfg.aliexpress?.appKey     || process.env.ALIEXPRESS_APP_KEY     || '';
+        const appSec = cfg.aliexpress?.appSecret  || process.env.ALIEXPRESS_APP_SECRET  || '';
+        const trackId = cfg.aliexpress?.trackingId || process.env.ALIEXPRESS_TRACKING_ID || '';
+        const country = (cfg.aliexpress?.targetCountry || 'IT').toUpperCase();
+        const { currency, language } = ALI_COUNTRY_MAP[country] ?? { currency: 'EUR', language: 'IT' };
 
-      // Richiede almeno parole chiave o categoria: senza filtri si pubblicherebbe spazzatura generica
-      const hasSearchCriteria = !!(ds.keywords?.trim() || ds.categoryIds?.trim());
-      if (!hasSearchCriteria) {
-        console.log(`[autopost] auto-search saltato userId=${userId}: configura parole chiave o categoria in Cerca Offerte → Salva filtri`);
-      }
-
-      if (appKey && appSec && hasSearchCriteria) {
-        const extra: Record<string, string> = {
-          tracking_id: trackId, target_currency: currency, target_language: language,
-          ship_to_country: country, sort: ds.sort || 'DEFAULT_SORT',
-          page_size: '20', page_no: '1',
-          fields: 'product_id,product_title,product_main_image_url,target_sale_price,target_original_price,target_sale_price_currency,discount,promotion_link,product_country',
-        };
-        if (ds.keywords)                      extra.keywords       = ds.keywords;
-        if (Number(ds.minPrice)  > 0)         extra.min_sale_price = String(Math.round(Number(ds.minPrice) * 100));
-        if (Number(ds.maxPrice)  > 0)         extra.max_sale_price = String(Math.round(Number(ds.maxPrice) * 100));
-        if (Number(ds.deliveryDays) > 0)      extra.delivery_days  = String(ds.deliveryDays);
-        if (ds.categoryIds)                   extra.category_ids   = ds.categoryIds;
-
-        const products = await aliAutoQuery(appKey, appSec, extra);
-        const minDisc  = Number(ds.minDiscount ?? 0);
-
-        // Filtra già pubblicati nelle ultime 24h
-        const recentRows = await sql`
-          SELECT source_url FROM published_posts
-          WHERE user_id = ${userId} AND published_at > now() - interval '24 hours'
-        `;
-        const publishedUrls = new Set(recentRows.map((r: any) => String(r.source_url)));
-
-        const candidate = products.find((p: any) => {
-          const disc = parseInt(String(p.discount ?? '0').replace('%', '')) || 0;
-          if (disc < minDisc) return false;
-          const url = p.promotion_link || `https://www.aliexpress.com/item/${p.product_id}.html`;
-          return !publishedUrls.has(url);
-        });
-
-        if (candidate) {
-          const discPct   = parseInt(String(candidate.discount ?? '0').replace('%', '')) || 0;
-          const salePrice = parseFloat(candidate.target_sale_price ?? '0') || 0;
-          const origPrice = parseFloat(candidate.target_original_price ?? '0') || salePrice;
-          const affUrl    = candidate.promotion_link || `https://www.aliexpress.com/item/${candidate.product_id}.html`;
-          const candidatePlatform: 'amazon' | 'aliexpress' = affUrl.toLowerCase().includes('amazon') ? 'amazon' : 'aliexpress';
-          const aliCurrSym2 = ALI_CURRENCY_SYM[country] ?? '€';
-
-          // Carica template e layout utente (come per Amazon)
-          const aliTplRow = await sql`SELECT id, config FROM templates WHERE (user_id = ${baseUserId} OR user_id = ${userId}) AND tipo NOT IN ('historical_low') ORDER BY (user_id = ${userId}) DESC, (tipo = 'normal') DESC, updated_at DESC NULLS LAST, (config->>'canvasW' IS NOT NULL) DESC, created_at DESC LIMIT 1`;
-          const aliTemplateId = aliTplRow[0]?.id ?? 'tpl1';
-          const aliTemplateCfg = parseTemplateCfg(aliTplRow[0]);
-          const aliLayoutRows = await sql`SELECT id, keyboard_id FROM layouts WHERE user_id = ${userId} AND tipo IN ('aliexpress', 'normal') ORDER BY tipo = 'aliexpress' DESC, created_at ASC LIMIT 1`;
-          const aliLayoutId = aliLayoutRows[0]?.id ?? '';
-          const aliKeyboardId = String(aliLayoutRows[0]?.keyboard_id ?? '');
-
-          post = {
-            id: crypto.randomUUID(), platform: candidatePlatform,
-            sourceUrl: affUrl, productId: String(candidate.product_id),
-            title: candidate.product_title ?? '',
-            image: candidate.product_main_image_url ?? '',
-            originalPrice: origPrice, discountedPrice: salePrice,
-            discountPercent: discPct,
-            customText: '', isHistoricalLow: false,
-            templateId: aliTemplateId, layoutId: aliLayoutId, keyboardId: aliKeyboardId, emoji: '🔴',
-            shipFromCountry: String(candidate.product_country || '').toUpperCase() || undefined,
-          };
-
-          const _aliAutoId = crypto.randomUUID();
-          await sql`INSERT INTO autopost_queue (id, user_id, posts, status, auto) VALUES (${_aliAutoId}, ${userId}, ${sql.json([post])}, 'draft', true)`.catch(e => console.warn('[autopost] ali auto-queue insert:', e.message));
-          console.log(`[autopost] auto-search in coda (draft): ${post.title?.slice(0, 50)}`);
-          continue;
-        } else {
-          console.log(`[autopost] auto-search: nessun prodotto nuovo trovato per userId=${userId}`);
+        // Richiede almeno parole chiave o categoria: senza filtri si pubblicherebbe spazzatura generica
+        const hasSearchCriteria = !!(ds.keywords?.trim() || ds.categoryIds?.trim());
+        if (!hasSearchCriteria) {
+          console.log(`[autopost] auto-search saltato userId=${userId}: configura parole chiave o categoria in Cerca Offerte → Salva filtri`);
         }
-      }
-    }
 
-    // ── Auto-publish Amazon dal pool deals_cache ─────────────────────────────
-    if (!queueItem && cfg.dealSearch?.autoPublishAmazon) {
-      const dsAmz       = cfg.dealSearch?.amazon ?? {};
-      const minDisc     = Number(dsAmz.minDiscount ?? 0);
-      const maxDisc     = Number(dsAmz.maxDiscount ?? 0);
-      const searchIdxs  = (dsAmz.searchIndexes ?? '').trim()
-        ? (dsAmz.searchIndexes as string).split(',').map((s: string) => s.trim()).filter(Boolean)
-        : [];
-      const sortMode    = cfg.dealSearch?.autoPublishSort ?? 'discount';
-      const wDiscount   = Number(cfg.dealSearch?.scoreWeightDiscount ?? 50);
-      const wRating     = Number(cfg.dealSearch?.scoreWeightRating   ?? 30);
-      const wReviews    = Number(cfg.dealSearch?.scoreWeightReviews  ?? 20);
-      const noDupeCat   = cfg.dealSearch?.noDupeCategory ?? false;
+        if (appKey && appSec && hasSearchCriteria) {
+          const extra: Record<string, string> = {
+            tracking_id: trackId, target_currency: currency, target_language: language,
+            ship_to_country: country, sort: ds.sort || 'DEFAULT_SORT',
+            page_size: '20', page_no: '1',
+            fields: 'product_id,product_title,product_main_image_url,target_sale_price,target_original_price,target_sale_price_currency,discount,promotion_link,product_country',
+          };
+          if (ds.keywords)                      extra.keywords       = ds.keywords;
+          if (Number(ds.minPrice)  > 0)         extra.min_sale_price = String(Math.round(Number(ds.minPrice) * 100));
+          if (Number(ds.maxPrice)  > 0)         extra.max_sale_price = String(Math.round(Number(ds.maxPrice) * 100));
+          if (Number(ds.deliveryDays) > 0)      extra.delivery_days  = String(ds.deliveryDays);
+          if (ds.categoryIds)                   extra.category_ids   = ds.categoryIds;
 
-      // Categoria dell'ultimo post pubblicato (per evitare consecutivi)
-      let lastCategory = '';
-      if (noDupeCat) {
-        const [lastPubAmz] = await sql`
-          SELECT category FROM published_posts
-          WHERE user_id = ${userId} AND platform = 'amazon'
-          ORDER BY published_at DESC LIMIT 1
-        `.catch(() => []);
-        lastCategory = String(lastPubAmz?.category ?? '');
-      }
+          const products = await aliAutoQuery(appKey, appSec, extra);
+          const minDisc  = Number(ds.minDiscount ?? 0);
 
-      // Escludi prodotti già pubblicati nelle ultime 48h + tutti i terminati
-      const recentAmz = await sql`
-        SELECT product_id FROM published_posts
-        WHERE user_id = ${userId} AND platform = 'amazon'
-          AND (published_at > now() - interval '48 hours' OR COALESCE(terminata, false) = true)
-      `.catch(() => []);
-      const recentAmzIds = new Set(recentAmz.map((r: any) => String(r.product_id)));
+          // Filtra già pubblicati nelle ultime 24h
+          const recentRows = await sql`
+            SELECT source_url FROM published_posts
+            WHERE user_id = ${userId} AND published_at > now() - interval '24 hours'
+          `;
+          const publishedUrls = new Set(recentRows.map((r: any) => String(r.source_url)));
 
-      // Titoli recenti per diversificazione keyword
-      const recentTitlesAmz = await sql`
-        SELECT title FROM published_posts
-        WHERE user_id = ${userId} AND platform = 'amazon'
-        ORDER BY published_at DESC LIMIT 5
-      `.catch(() => []);
-      const recentKwSets = recentTitlesAmz.map((r: any) => extractKeywords(String(r.title ?? '')));
+          const candidate = products.find((p: any) => {
+            const disc = parseInt(String(p.discount ?? '0').replace('%', '')) || 0;
+            if (disc < minDisc) return false;
+            const url = p.promotion_link || `https://www.aliexpress.com/item/${p.product_id}.html`;
+            return !publishedUrls.has(url);
+          });
 
-      // Verifica se è ora di pubblicare un multi-post automatico
-      const autoMultiEvery = Number(cfg.dealSearch?.autoMultiEvery ?? 0);
-      let shouldPublishMulti = false;
-      if (autoMultiEvery > 0) {
-        const [sinceMultiRow] = await sql`
-          SELECT COUNT(*)::int AS cnt FROM published_posts
-          WHERE user_id = ${userId} AND platform = 'amazon'
-            AND NOT COALESCE(is_multi, false)
-            AND published_at > COALESCE(
-              (SELECT MAX(published_at) FROM published_posts
-               WHERE user_id = ${userId} AND platform = 'amazon' AND COALESCE(is_multi, false) = true),
-              now() - interval '30 days'
-            )
-        `.catch(() => [{ cnt: 0 }]);
-        shouldPublishMulti = Number(sinceMultiRow?.cnt ?? 0) >= autoMultiEvery;
-      }
+          if (candidate) {
+            const discPct   = parseInt(String(candidate.discount ?? '0').replace('%', '')) || 0;
+            const salePrice = parseFloat(candidate.target_sale_price ?? '0') || 0;
+            const origPrice = parseFloat(candidate.target_original_price ?? '0') || salePrice;
+            const affUrl    = candidate.promotion_link || `https://www.aliexpress.com/item/${candidate.product_id}.html`;
+            const candidatePlatform: 'amazon' | 'aliexpress' = affUrl.toLowerCase().includes('amazon') ? 'amazon' : 'aliexpress';
+            const aliCurrSym2 = ALI_CURRENCY_SYM[country] ?? '€';
 
-      const cacheRows = await sql`
-        SELECT product_id, title, image, original_price::float, discounted_price::float,
-               discount_percent, currency, category, search_index, url, affiliate_url,
-               COALESCE(rating, 0)::float AS review_rating,
-               COALESCE(review_count, 0) AS review_count
-        FROM deals_cache
-        WHERE user_id = ${userId} AND platform = 'amazon'
-          AND (${minDisc} = 0 OR discount_percent >= ${minDisc})
-          AND (${maxDisc} = 0 OR discount_percent <= ${maxDisc})
-        LIMIT 500
-      `;
+            // Carica template e layout utente (come per Amazon)
+            const aliTplRow = await sql`SELECT id, config FROM templates WHERE (user_id = ${baseUserId} OR user_id = ${userId}) AND tipo NOT IN ('historical_low') ORDER BY (user_id = ${userId}) DESC, (tipo = 'normal') DESC, updated_at DESC NULLS LAST, (config->>'canvasW' IS NOT NULL) DESC, created_at DESC LIMIT 1`;
+            const aliTemplateId = aliTplRow[0]?.id ?? 'tpl1';
+            const aliTemplateCfg = parseTemplateCfg(aliTplRow[0]);
+            const aliLayoutRows = await sql`SELECT id, keyboard_id FROM layouts WHERE user_id = ${userId} AND tipo IN ('aliexpress', 'normal') ORDER BY tipo = 'aliexpress' DESC, created_at ASC LIMIT 1`;
+            const aliLayoutId = aliLayoutRows[0]?.id ?? '';
+            const aliKeyboardId = String(aliLayoutRows[0]?.keyboard_id ?? '');
 
-      // Filtra: già pubblicati, categoria (fix null), no dupe cat, keyword diversity
-      let skippedEnvTag = 0;
-      let candidates = cacheRows.filter((r: any) => {
-        if (recentAmzIds.has(String(r.product_id))) return false;
-        // Mai pubblicare dal pool un link con il tag di sistema (.env) se per questo profilo
-        // non è previsto (né suo, né del master, né credenziali .env).
-        if (hasUnexpectedEnvTag(String(r.affiliate_url || r.url || ''), userId, cfg, rowMasterCfg, rowAmazonCreds)) { skippedEnvTag++; return false; }
-        if (searchIdxs.length > 0 && !searchIdxs.includes(String(r.search_index ?? ''))) return false;
-        if (noDupeCat && lastCategory && String(r.category) === lastCategory) return false;
-        const candKws = extractKeywords(String(r.title ?? ''));
-        if (recentKwSets.some(kws => [...candKws].filter(w => kws.has(w)).length >= 2)) return false;
-        return true;
-      });
-      if (skippedEnvTag) console.log(`[autopost] pool ${userId}: ${skippedEnvTag} offerte escluse (link con tag di sistema non previsto per il profilo)`);
+            post = {
+              id: crypto.randomUUID(), platform: candidatePlatform,
+              sourceUrl: affUrl, productId: String(candidate.product_id),
+              title: candidate.product_title ?? '',
+              image: candidate.product_main_image_url ?? '',
+              originalPrice: origPrice, discountedPrice: salePrice,
+              discountPercent: discPct,
+              customText: '', isHistoricalLow: false,
+              templateId: aliTemplateId, layoutId: aliLayoutId, keyboardId: aliKeyboardId, emoji: '🔴',
+              shipFromCountry: String(candidate.product_country || '').toUpperCase() || undefined,
+            };
 
-      // Ordina per score o per sconto
-      if (sortMode === 'score') {
-        candidates = candidates.sort((a: any, b: any) =>
-          computeScore(
-            { discountPercent: b.discount_percent, reviewRating: b.review_rating, reviewCount: b.review_count },
-            { discount: wDiscount, rating: wRating, reviews: wReviews },
-          ) -
-          computeScore(
-            { discountPercent: a.discount_percent, reviewRating: a.review_rating, reviewCount: a.review_count },
-            { discount: wDiscount, rating: wRating, reviews: wReviews },
-          )
-        );
-      } else {
-        candidates = candidates.sort((a: any, b: any) => b.discount_percent - a.discount_percent);
-      }
-
-      // ── Auto multi-post: raggruppa per keyword simile ──────────────────────
-      if (shouldPublishMulti && candidates.length >= 2) {
-        const multiSize = Math.min(6, candidates.length);
-        const kwMap = new Map<string, any[]>();
-        for (const cand of candidates) {
-          for (const kw of extractKeywords(String(cand.title ?? ''))) {
-            if (!kwMap.has(kw)) kwMap.set(kw, []);
-            kwMap.get(kw)!.push(cand);
+            const _aliAutoId = crypto.randomUUID();
+            await sql`INSERT INTO autopost_queue (id, user_id, posts, status, auto) VALUES (${_aliAutoId}, ${userId}, ${sql.json([post])}, 'draft', true)`.catch(e => console.warn('[autopost] ali auto-queue insert:', e.message));
+            console.log(`[autopost] auto-search in coda (draft): ${post.title?.slice(0, 50)}`);
+            continue profili;
+          } else {
+            console.log(`[autopost] auto-search: nessun prodotto nuovo trovato per userId=${userId}`);
           }
         }
-        let multiCandidates: any[] = [];
-        for (const cluster of kwMap.values()) {
-          if (cluster.length > multiCandidates.length) multiCandidates = cluster;
+      }
+
+      // ── Auto-publish Amazon dal pool deals_cache ─────────────────────────────
+      if (turno === 'amazon' && !queueItem && cfg.dealSearch?.autoPublishAmazon) {
+        const dsAmz       = cfg.dealSearch?.amazon ?? {};
+        const minDisc     = Number(dsAmz.minDiscount ?? 0);
+        const maxDisc     = Number(dsAmz.maxDiscount ?? 0);
+        const searchIdxs  = (dsAmz.searchIndexes ?? '').trim()
+          ? (dsAmz.searchIndexes as string).split(',').map((s: string) => s.trim()).filter(Boolean)
+          : [];
+        const sortMode    = cfg.dealSearch?.autoPublishSort ?? 'discount';
+        const wDiscount   = Number(cfg.dealSearch?.scoreWeightDiscount ?? 50);
+        const wRating     = Number(cfg.dealSearch?.scoreWeightRating   ?? 30);
+        const wReviews    = Number(cfg.dealSearch?.scoreWeightReviews  ?? 20);
+        const noDupeCat   = cfg.dealSearch?.noDupeCategory ?? false;
+
+        // Categoria dell'ultimo post pubblicato (per evitare consecutivi)
+        let lastCategory = '';
+        if (noDupeCat) {
+          // published_posts non ha una colonna categoria (prima la query falliva in silenzio e il filtro non agiva mai):
+          // categoria dell'ultimo post Amazon del profilo dal pool offerte (deals_cache) o, in mancanza, dal post creato (posts.cat)
+          const [lastPubAmz] = await sql`
+            SELECT pp.product_id,
+                   COALESCE(NULLIF((SELECT dc.category FROM deals_cache dc WHERE dc.user_id = ${userId} AND dc.platform = 'amazon' AND dc.product_id = pp.product_id LIMIT 1), ''),
+                            NULLIF((SELECT p.cat FROM posts p WHERE p.id = pp.id LIMIT 1), ''), '') AS category
+            FROM published_posts pp
+            WHERE pp.user_id = ${userId} AND pp.platform = 'amazon' AND NOT COALESCE(pp.is_multi, false)
+            ORDER BY pp.published_at DESC LIMIT 1
+          `.catch((e: any) => { console.warn(`[autopost] categoria ultimo post non leggibile (${e?.message}): filtro categoria non applicato`); return []; });
+          lastCategory = String(lastPubAmz?.category ?? '');
         }
-        if (multiCandidates.length < 2) multiCandidates = candidates;
-        multiCandidates = multiCandidates.slice(0, multiSize);
 
-        const mTplRow = await sql`SELECT id, config FROM templates WHERE (user_id = ${baseUserId} OR user_id = ${userId}) AND tipo NOT IN ('historical_low') ORDER BY (user_id = ${userId}) DESC, (tipo = 'normal') DESC, updated_at DESC NULLS LAST, (config->>'canvasW' IS NOT NULL) DESC, created_at DESC LIMIT 1`;
-        const mTemplateId = mTplRow[0]?.id ?? 'tpl1';
-        const mTemplateCfg = parseTemplateCfg(mTplRow[0]);
-        const mLayoutRows = await sql`SELECT id, keyboard_id FROM layouts WHERE (user_id = ${userId} OR user_id = ${baseUserId}) AND tipo = 'multi' ORDER BY updated_at DESC NULLS LAST, created_at DESC LIMIT 1`.catch(() => []);
-        const mLayoutId = mLayoutRows[0]?.id ?? '';
-        const mKeyboardId = String(mLayoutRows[0]?.keyboard_id ?? '');
-        const CSYM_M: Record<string, string> = { EUR: '€', USD: '$', GBP: '£', JPY: '¥', CAD: 'CA$', BRL: 'R$', PLN: 'zł', RUB: '₽' };
+        // Escludi prodotti già pubblicati nelle ultime 48h + tutti i terminati
+        const recentAmz = await sql`
+          SELECT product_id FROM published_posts
+          WHERE user_id = ${userId} AND platform = 'amazon'
+            AND (published_at > now() - interval '48 hours' OR COALESCE(terminata, false) = true)
+        `.catch(() => []);
+        const recentAmzIds = new Set(recentAmz.map((r: any) => String(r.product_id)));
 
-        const multiPosts = multiCandidates.map((cand: any) => ({
-          id: crypto.randomUUID(), platform: 'amazon',
-          sourceUrl: String(cand.affiliate_url || cand.url),
-          productId: String(cand.product_id),
-          title: cand.title ?? '', image: cand.image ?? '',
-          originalPrice: Number(cand.original_price), discountedPrice: Number(cand.discounted_price),
-          discountPercent: Number(cand.discount_percent),
-          customText: '', isHistoricalLow: false,
-          templateId: mTemplateId, layoutId: mLayoutId, keyboardId: mKeyboardId, emoji: '🟡',
-          cat: cand.category || undefined,
-        }));
+        // Titoli recenti per diversificazione keyword
+        const recentTitlesAmz = await sql`
+          SELECT title FROM published_posts
+          WHERE user_id = ${userId} AND platform = 'amazon'
+          ORDER BY published_at DESC LIMIT 5
+        `.catch(() => []);
+        const recentKwSets = recentTitlesAmz.map((r: any) => extractKeywords(String(r.title ?? '')));
 
-        const _multiAutoId = crypto.randomUUID();
-        await sql`INSERT INTO autopost_queue (id, user_id, posts, status, auto) VALUES (${_multiAutoId}, ${userId}, ${sql.json(multiPosts)}, 'draft', true)`.catch(e => console.warn('[autopost] multi auto-queue insert:', e.message));
-        console.log(`[autopost] Amazon multi-post in coda (draft): ${multiPosts.length} prodotti`);
-        continue;
-      } else {
+        // Verifica se è ora di pubblicare un multi-post automatico
+        const autoMultiEvery = Number(cfg.dealSearch?.autoMultiEvery ?? 0);
+        let shouldPublishMulti = false;
+        if (autoMultiEvery > 0) {
+          const [sinceMultiRow] = await sql`
+            SELECT COUNT(*)::int AS cnt FROM published_posts
+            WHERE user_id = ${userId} AND platform = 'amazon'
+              AND NOT COALESCE(is_multi, false)
+              AND published_at > COALESCE(
+                (SELECT MAX(published_at) FROM published_posts
+                 WHERE user_id = ${userId} AND platform = 'amazon' AND COALESCE(is_multi, false) = true),
+                now() - interval '30 days'
+              )
+          `.catch(() => [{ cnt: 0 }]);
+          shouldPublishMulti = Number(sinceMultiRow?.cnt ?? 0) >= autoMultiEvery;
+        }
 
-      const amzCandidate = candidates[0] ?? null;
-
-      if (amzCandidate) {
-        const amzLayouts = await sql`
-          SELECT id, keyboard_id FROM layouts WHERE user_id = ${userId}
-            AND tipo IN ('amazon', 'normal', 'historical_low')
-          ORDER BY tipo = 'amazon' DESC, created_at ASC LIMIT 1
+        const cacheRows = await sql`
+          SELECT product_id, title, image, original_price::float, discounted_price::float,
+                 discount_percent, currency, category, search_index, url, affiliate_url,
+                 COALESCE(rating, 0)::float AS review_rating,
+                 COALESCE(review_count, 0) AS review_count
+          FROM deals_cache
+          WHERE user_id = ${userId} AND platform = 'amazon'
+            AND (${minDisc} = 0 OR discount_percent >= ${minDisc})
+            AND (${maxDisc} = 0 OR discount_percent <= ${maxDisc})
+          LIMIT 500
         `;
-        const layoutId = amzLayouts[0]?.id ?? '';
-        const amzKeyboardId = String(amzLayouts[0]?.keyboard_id ?? '');
-        const tplRow = await sql`SELECT id, config FROM templates WHERE (user_id = ${baseUserId} OR user_id = ${userId}) AND tipo NOT IN ('historical_low') ORDER BY (user_id = ${userId}) DESC, (tipo = 'normal') DESC, updated_at DESC NULLS LAST, (config->>'canvasW' IS NOT NULL) DESC, created_at DESC LIMIT 1`;
-        const templateId  = tplRow[0]?.id ?? 'tpl1';
-        const templateCfg = parseTemplateCfg(tplRow[0]);
 
-        const discountedPrice = Number(amzCandidate.discounted_price);
-        const originalPrice   = Number(amzCandidate.original_price);
-        const discountPercent = Number(amzCandidate.discount_percent);
-        const CURRENCY_SYM: Record<string, string> = {
-          EUR: '€', USD: '$', GBP: '£', JPY: '¥', CAD: 'CA$', BRL: 'R$', PLN: 'zł', RUB: '₽',
-        };
-        const currSym = CURRENCY_SYM[String(amzCandidate.currency ?? 'EUR').toUpperCase()] ?? '€';
+        // Filtra: già pubblicati, categoria (fix null), no dupe cat, keyword diversity
+        let skippedEnvTag = 0;
+        let candidates = cacheRows.filter((r: any) => {
+          if (recentAmzIds.has(String(r.product_id))) return false;
+          // Mai pubblicare dal pool un link con il tag di sistema (.env) se per questo profilo
+          // non è previsto (né suo, né del master, né credenziali .env).
+          if (hasUnexpectedEnvTag(String(r.affiliate_url || r.url || ''), userId, cfg, rowMasterCfg, rowAmazonCreds)) { skippedEnvTag++; return false; }
+          if (searchIdxs.length > 0 && !searchIdxs.includes(String(r.search_index ?? ''))) return false;
+          if (noDupeCat && lastCategory && String(r.category) === lastCategory) return false;
+          const candKws = extractKeywords(String(r.title ?? ''));
+          if (recentKwSets.some(kws => [...candKws].filter(w => kws.has(w)).length >= 2)) return false;
+          return true;
+        });
+        if (skippedEnvTag) console.log(`[autopost] pool ${userId}: ${skippedEnvTag} offerte escluse (link con tag di sistema non previsto per il profilo)`);
 
-        const reviewRating  = Number(amzCandidate.review_rating  ?? 0);
-        const reviewCount   = Number(amzCandidate.review_count   ?? 0);
+        // Ordina per score o per sconto
+        if (sortMode === 'score') {
+          candidates = candidates.sort((a: any, b: any) =>
+            computeScore(
+              { discountPercent: b.discount_percent, reviewRating: b.review_rating, reviewCount: b.review_count },
+              { discount: wDiscount, rating: wRating, reviews: wReviews },
+            ) -
+            computeScore(
+              { discountPercent: a.discount_percent, reviewRating: a.review_rating, reviewCount: a.review_count },
+              { discount: wDiscount, rating: wRating, reviews: wReviews },
+            )
+          );
+        } else {
+          candidates = candidates.sort((a: any, b: any) => b.discount_percent - a.discount_percent);
+        }
 
-        let stelleStr     = reviewRating > 0 ? String(reviewRating.toFixed(1)) : '';
-        let recensioniStr = reviewCount  > 0 ? String(reviewCount)             : '';
-
-        // Creators API non supporta customerReviews → scraping dalla pagina prodotto
-        if (!stelleStr) {
-          const mktCode   = (cfg.amazon?.marketplace || 'IT').toUpperCase();
-          const mktDomain = MARKETPLACE_DOMAINS[mktCode] ?? 'www.amazon.it';
-          const scraped   = await scrapeAmazonRating(String(amzCandidate.product_id), mktDomain);
-          if (scraped.stelle) {
-            stelleStr     = scraped.stelle;
-            recensioniStr = scraped.recensioni;
-            // Aggiorna cache per evitare scraping al prossimo giro
-            const nr = parseFloat(scraped.stelle) || 0;
-            const nc = parseInt(scraped.recensioni.replace(/\D/g, '')) || 0;
-            if (nr > 0 || nc > 0) {
-              sql`UPDATE deals_cache SET rating = ${nr}, review_count = ${nc}
-                  WHERE user_id = ${userId} AND platform = 'amazon'
-                    AND product_id = ${String(amzCandidate.product_id)}`.catch(() => {});
+        // ── Auto multi-post: raggruppa per keyword simile ──────────────────────
+        if (shouldPublishMulti && candidates.length >= 2) {
+          const multiSize = Math.min(6, candidates.length);
+          const kwMap = new Map<string, any[]>();
+          for (const cand of candidates) {
+            for (const kw of extractKeywords(String(cand.title ?? ''))) {
+              if (!kwMap.has(kw)) kwMap.set(kw, []);
+              kwMap.get(kw)!.push(cand);
             }
           }
+          let multiCandidates: any[] = [];
+          for (const cluster of kwMap.values()) {
+            if (cluster.length > multiCandidates.length) multiCandidates = cluster;
+          }
+          if (multiCandidates.length < 2) multiCandidates = candidates;
+          multiCandidates = multiCandidates.slice(0, multiSize);
+
+          const mTplRow = await sql`SELECT id, config FROM templates WHERE (user_id = ${baseUserId} OR user_id = ${userId}) AND tipo NOT IN ('historical_low') ORDER BY (user_id = ${userId}) DESC, (tipo = 'normal') DESC, updated_at DESC NULLS LAST, (config->>'canvasW' IS NOT NULL) DESC, created_at DESC LIMIT 1`;
+          const mTemplateId = mTplRow[0]?.id ?? 'tpl1';
+          const mTemplateCfg = parseTemplateCfg(mTplRow[0]);
+          const mLayoutRows = await sql`SELECT id, keyboard_id FROM layouts WHERE (user_id = ${userId} OR user_id = ${baseUserId}) AND tipo = 'multi' ORDER BY updated_at DESC NULLS LAST, created_at DESC LIMIT 1`.catch(() => []);
+          const mLayoutId = mLayoutRows[0]?.id ?? '';
+          const mKeyboardId = String(mLayoutRows[0]?.keyboard_id ?? '');
+          const CSYM_M: Record<string, string> = { EUR: '€', USD: '$', GBP: '£', JPY: '¥', CAD: 'CA$', BRL: 'R$', PLN: 'zł', RUB: '₽' };
+
+          const multiPosts = multiCandidates.map((cand: any) => ({
+            id: crypto.randomUUID(), platform: 'amazon',
+            sourceUrl: String(cand.affiliate_url || cand.url),
+            productId: String(cand.product_id),
+            title: cand.title ?? '', image: cand.image ?? '',
+            originalPrice: Number(cand.original_price), discountedPrice: Number(cand.discounted_price),
+            discountPercent: Number(cand.discount_percent),
+            customText: '', isHistoricalLow: false,
+            templateId: mTemplateId, layoutId: mLayoutId, keyboardId: mKeyboardId, emoji: '🟡',
+            cat: cand.category || undefined,
+          }));
+
+          const _multiAutoId = crypto.randomUUID();
+          await sql`INSERT INTO autopost_queue (id, user_id, posts, status, auto) VALUES (${_multiAutoId}, ${userId}, ${sql.json(multiPosts)}, 'draft', true)`.catch(e => console.warn('[autopost] multi auto-queue insert:', e.message));
+          console.log(`[autopost] Amazon multi-post in coda (draft): ${multiPosts.length} prodotti`);
+          continue profili;
+        } else {
+
+        const amzCandidate = candidates[0] ?? null;
+
+        if (amzCandidate) {
+          const amzLayouts = await sql`
+            SELECT id, keyboard_id FROM layouts WHERE user_id = ${userId}
+              AND tipo IN ('amazon', 'normal', 'historical_low')
+            ORDER BY tipo = 'amazon' DESC, created_at ASC LIMIT 1
+          `;
+          const layoutId = amzLayouts[0]?.id ?? '';
+          const amzKeyboardId = String(amzLayouts[0]?.keyboard_id ?? '');
+          const tplRow = await sql`SELECT id, config FROM templates WHERE (user_id = ${baseUserId} OR user_id = ${userId}) AND tipo NOT IN ('historical_low') ORDER BY (user_id = ${userId}) DESC, (tipo = 'normal') DESC, updated_at DESC NULLS LAST, (config->>'canvasW' IS NOT NULL) DESC, created_at DESC LIMIT 1`;
+          const templateId  = tplRow[0]?.id ?? 'tpl1';
+          const templateCfg = parseTemplateCfg(tplRow[0]);
+
+          const discountedPrice = Number(amzCandidate.discounted_price);
+          const originalPrice   = Number(amzCandidate.original_price);
+          const discountPercent = Number(amzCandidate.discount_percent);
+          const CURRENCY_SYM: Record<string, string> = {
+            EUR: '€', USD: '$', GBP: '£', JPY: '¥', CAD: 'CA$', BRL: 'R$', PLN: 'zł', RUB: '₽',
+          };
+          const currSym = CURRENCY_SYM[String(amzCandidate.currency ?? 'EUR').toUpperCase()] ?? '€';
+
+          const reviewRating  = Number(amzCandidate.review_rating  ?? 0);
+          const reviewCount   = Number(amzCandidate.review_count   ?? 0);
+
+          let stelleStr     = reviewRating > 0 ? String(reviewRating.toFixed(1)) : '';
+          let recensioniStr = reviewCount  > 0 ? String(reviewCount)             : '';
+
+          // Creators API non supporta customerReviews → scraping dalla pagina prodotto
+          if (!stelleStr) {
+            const mktCode   = (cfg.amazon?.marketplace || 'IT').toUpperCase();
+            const mktDomain = MARKETPLACE_DOMAINS[mktCode] ?? 'www.amazon.it';
+            const scraped   = await scrapeAmazonRating(String(amzCandidate.product_id), mktDomain);
+            if (scraped.stelle) {
+              stelleStr     = scraped.stelle;
+              recensioniStr = scraped.recensioni;
+              // Aggiorna cache per evitare scraping al prossimo giro
+              const nr = parseFloat(scraped.stelle) || 0;
+              const nc = parseInt(scraped.recensioni.replace(/\D/g, '')) || 0;
+              if (nr > 0 || nc > 0) {
+                sql`UPDATE deals_cache SET rating = ${nr}, review_count = ${nc}
+                    WHERE user_id = ${userId} AND platform = 'amazon'
+                      AND product_id = ${String(amzCandidate.product_id)}`.catch(() => {});
+              }
+            }
+          }
+
+          post = {
+            id: crypto.randomUUID(), platform: 'amazon',
+            sourceUrl: amzCandidate.affiliate_url || amzCandidate.url,
+            productId: String(amzCandidate.product_id),
+            title: amzCandidate.title ?? '', image: amzCandidate.image ?? '',
+            originalPrice, discountedPrice, discountPercent,
+            customText: '', isHistoricalLow: false,
+            templateId, layoutId, keyboardId: amzKeyboardId, emoji: '🟡',
+            stelle:     stelleStr     || undefined,
+            recensioni: recensioniStr || undefined,
+            cat:        amzCandidate.category || undefined,
+          };
+
+          const _amzAutoId = crypto.randomUUID();
+          await sql`INSERT INTO autopost_queue (id, user_id, posts, status, auto) VALUES (${_amzAutoId}, ${userId}, ${sql.json([post])}, 'draft', true)`.catch(e => console.warn('[autopost] amz auto-queue insert:', e.message));
+          const scoreLog = sortMode === 'score'
+            ? ` score=${computeScore({ discountPercent, reviewRating: amzCandidate.review_rating, reviewCount: amzCandidate.review_count }, { discount: wDiscount, rating: wRating, reviews: wReviews }).toFixed(2)}`
+            : '';
+          console.log(`[autopost] Amazon pool in coda (draft): ${post.title?.slice(0, 50)} (${discountPercent}%${scoreLog})`);
+          continue profili;
+        } else {
+          console.log(`[autopost] Amazon pool vuoto o tutti già pubblicati userId=${userId}`);
         }
-
-        post = {
-          id: crypto.randomUUID(), platform: 'amazon',
-          sourceUrl: amzCandidate.affiliate_url || amzCandidate.url,
-          productId: String(amzCandidate.product_id),
-          title: amzCandidate.title ?? '', image: amzCandidate.image ?? '',
-          originalPrice, discountedPrice, discountPercent,
-          customText: '', isHistoricalLow: false,
-          templateId, layoutId, keyboardId: amzKeyboardId, emoji: '🟡',
-          stelle:     stelleStr     || undefined,
-          recensioni: recensioniStr || undefined,
-          cat:        amzCandidate.category || undefined,
-        };
-
-        const _amzAutoId = crypto.randomUUID();
-        await sql`INSERT INTO autopost_queue (id, user_id, posts, status, auto) VALUES (${_amzAutoId}, ${userId}, ${sql.json([post])}, 'draft', true)`.catch(e => console.warn('[autopost] amz auto-queue insert:', e.message));
-        const scoreLog = sortMode === 'score'
-          ? ` score=${computeScore({ discountPercent, reviewRating: amzCandidate.review_rating, reviewCount: amzCandidate.review_count }, { discount: wDiscount, rating: wRating, reviews: wReviews }).toFixed(2)}`
-          : '';
-        console.log(`[autopost] Amazon pool in coda (draft): ${post.title?.slice(0, 50)} (${discountPercent}%${scoreLog})`);
-        continue;
-      } else {
-        console.log(`[autopost] Amazon pool vuoto o tutti già pubblicati userId=${userId}`);
+        } // fine else (single post vs multi)
       }
-      } // fine else (single post vs multi)
     }
 
     if (!queueItem || !post) {
