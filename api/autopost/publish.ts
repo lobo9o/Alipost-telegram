@@ -4,6 +4,7 @@ import { redactSecrets } from '../../lib/redact.js';
 import { withErrorHandler, isAuthorizedJob } from '../_utils.js';
 import { checkPostPrice, prezziRaggruppatiAmazon, raggruppamentoAttivo } from '../_priceCheck.js';
 import { conPriorita, prioritaControllo } from '../../lib/amazonContesto.js';
+import { PROPOSTA, frequenzaAdattivaAttiva, colonnaDisponibile, prendiDovuti, fissaProssimo, controllabile } from '../../lib/pianificaControlli.js';
 import { resolveAmazonCreds, hasUnexpectedEnvTag } from '../../lib/amazonCreds.js';
 import { getProductEmoji } from '../_titleFormat.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
@@ -2256,7 +2257,24 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
           ORDER BY last_checked_at ASC NULLS FIRST
           LIMIT 40
         `.catch(() => []);
-      const toCheck = [...erroreToCheck, ...normalToCheck];
+      let toCheck: any[] = [...erroreToCheck, ...normalToCheck];
+      // Frequenza adattiva (PREZZI_FREQUENZA_ADATTIVA=on + colonna next_check_at): al posto delle due query a intervallo fisso,
+      // i post DOVUTI per prossima scadenza di tutti i canali dell'utente, presi in carico con lease (nessun doppio controllo).
+      const adattiva = frequenzaAdattivaAttiva() && await colonnaDisponibile(sql);
+      if (adattiva) {
+        const ambito = secondaryPattern ? userId : userId;   // radice: tutti i suoi canali; secondario: solo i propri post
+        // post nuovi o precedenti alla migrazione: prima scadenza (solo quelli per cui un controllo serve davvero)
+        await sql`UPDATE published_posts SET next_check_at = published_at + (CASE WHEN custom_text ILIKE '%ERRORE%' THEN interval '1 minute' ELSE interval '15 minutes' END)
+          WHERE id IN (SELECT id FROM published_posts WHERE (user_id = ${ambito} OR (${!!secondaryPattern} AND user_id LIKE ${userId + ':%'}))
+            AND next_check_at IS NULL AND NOT COALESCE(terminata, false) AND platform <> 'aliexpress'
+            AND (NOT COALESCE(is_multi, false) OR custom_text ILIKE '%ERRORE%') LIMIT 500)`.catch(() => {});
+        toCheck = secondaryPattern
+          ? await prendiDovuti(sql, userId, PROPOSTA, sql`TRUE` /* + filtroPostConfigurati quando unito a fix/canali-rimossi */, selectCols).catch(() => [])
+          : await sql`WITH d AS (SELECT id AS dovuto_id FROM published_posts WHERE user_id = ${userId} AND NOT COALESCE(terminata, false)
+                AND next_check_at IS NOT NULL AND next_check_at <= now() ORDER BY next_check_at LIMIT ${PROPOSTA.budgetPerCiclo} FOR UPDATE SKIP LOCKED)
+              UPDATE published_posts SET next_check_at = now() + ${PROPOSTA.leaseMin + ' minutes'}::interval, last_checked_at = now()
+              FROM d WHERE published_posts.id = d.dovuto_id RETURNING ${selectCols}`.catch(() => []);
+      }
 
       // PostTap: carica config una volta per il loop terminata
       const [ptTermRow] = await sql`SELECT enabled, cookie FROM posttap_sessions WHERE user_id = ${baseUserId}`.catch(() => [] as any[]);
@@ -2283,8 +2301,9 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
         console.log(`[autopost] price-check ${userId}: ${prezziNoti.size} prezzi da GetItems raggruppati`);
       }
       for (const pub of toCheck) {
-        // Aggiorna subito per evitare doppio check in run sovrapposti
-        await sql`UPDATE published_posts SET last_checked_at = now() WHERE id = ${pub.id}`.catch(() => {});
+        // Aggiorna subito per evitare doppio check in run sovrapposti (con la frequenza adattiva lo ha già fatto la presa in carico)
+        if (!adattiva) await sql`UPDATE published_posts SET last_checked_at = now() WHERE id = ${pub.id}`.catch(() => {});
+        if (adattiva && !controllabile(pub as any)) { await sql`UPDATE published_posts SET next_check_at = NULL WHERE id = ${pub.id}`.catch(() => {}); continue; }
 
         // AliExpress non ha price-check affidabile — skip
         if (pub.platform === 'aliexpress') continue;
@@ -2293,6 +2312,8 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
         const check = await conPriorita(prioritaControllo(pub as any), () => checkPostPrice(pub as any, cfg, rowAmazonCreds, prezziNoti.get(String(pub.id))))
           .catch(() => ({ valid: true as const, currentPrice: undefined as number | undefined }));
         console.log(`[autopost] price-check ${pub.productId}: valid=${check.valid} price=${check.currentPrice ?? '-'} stored=${pub.discountedPrice} orig=${pub.originalPrice} chatId=${pub.chatId}`);
+
+        if (adattiva && check.valid) await fissaProssimo(sql, String(pub.id), PROPOSTA, String(pub.customText ?? '').toUpperCase().includes('ERRORE'), (pub as any).publishedAt, !!(check as any).nonVerificato).catch(() => {});
 
         // Registra il prezzo corrente nello storico anche se valido
         if (check.currentPrice && pub.productId) {
