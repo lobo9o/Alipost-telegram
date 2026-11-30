@@ -5,14 +5,19 @@
 // CONFIGURABILE (predefinito prudente 1 TPS). Oltre il limite Amazon risponde 429 TooManyRequests.
 // Tutto il resto (code, attese massime, tentativi, pause) è una scelta nostra, configurabile.
 //
-// Priorità: 1 monitor (Monitor Canali) · 2 manuale (ricerca/aggiunta dalla Mini App) · 3 prezzi (controlli prezzo) ·
-// 4 fondo (ricerche automatiche, aggiornamento cache). Una richiesta più importante passa davanti a quelle in attesa; una
-// richiesta che aspetta da molto "invecchia" e sale di priorità (nessuna attesa infinita).
+// Priorità: 1 monitor (Monitor Canali) · 2 errore (controlli degli errori di prezzo appena pubblicati) · 3 manuale (ricerca
+// dalla Mini App) · 4 recente (controlli delle offerte normali recenti) · 5 vecchio (controlli dei vecchi post) · 6 fondo
+// (ricerca automatica, aggiornamento cache). 'prezzi' è accettato come sinonimo di 'recente' (compatibilità).
+// Una richiesta più importante passa davanti; una richiesta ferma da troppo riceve una quota di slot (nessuna attesa infinita).
 // Isolamento: ogni account (impronta della credenziale) ha code, ritmo e pause proprie: un 429 di un account non rallenta gli altri.
 // Nei log e nelle metriche compaiono solo impronte e numeri, mai credenziali o token.
 
-export type Priorita = 'monitor' | 'manuale' | 'prezzi' | 'fondo';
-export const PRIORITA: Priorita[] = ['monitor', 'manuale', 'prezzi', 'fondo'];
+export type Priorita = 'monitor' | 'errore' | 'manuale' | 'recente' | 'vecchio' | 'fondo';
+export type PrioritaRichiesta = Priorita | 'prezzi';
+export const PRIORITA: Priorita[] = ['monitor', 'errore', 'manuale', 'recente', 'vecchio', 'fondo'];
+const normalizza = (p: PrioritaRichiesta): Priorita => (p === 'prezzi' ? 'recente' : p);
+/** Livelli che cedono il posto più a lungo dopo un 429 (non Monitor, errori di prezzo, ricerca manuale). */
+const CEDONO: Priorita[] = ['recente', 'vecchio', 'fondo'];
 
 export interface Orologio { now(): number; setTimeout(fn: () => void, ms: number): unknown; clearTimeout(t: unknown): void }
 export const orologioReale: Orologio = { now: () => Date.now(), setTimeout: (f, ms) => setTimeout(f, ms), clearTimeout: t => clearTimeout(t as any) };
@@ -36,20 +41,20 @@ export interface OpzioniGestore {
   casuale?: () => number;
 }
 const PREDEF = {
-  limiteCoda: { monitor: 200, manuale: 50, prezzi: 500, fondo: 300 } as Record<Priorita, number>,
-  attesaMaxMs: { monitor: 60_000, manuale: 30_000, prezzi: 15 * 60_000, fondo: 30 * 60_000 } as Record<Priorita, number>,
-  tentativi429: { monitor: 2, manuale: 1, prezzi: 0, fondo: 0 } as Record<Priorita, number>,
-  tentativiErrore: { monitor: 1, manuale: 1, prezzi: 0, fondo: 0 } as Record<Priorita, number>,
+  limiteCoda: { monitor: 200, errore: 200, manuale: 50, recente: 500, vecchio: 1000, fondo: 300 } as Record<Priorita, number>,
+  attesaMaxMs: { monitor: 60_000, errore: 120_000, manuale: 30_000, recente: 15 * 60_000, vecchio: 30 * 60_000, fondo: 30 * 60_000 } as Record<Priorita, number>,
+  tentativi429: { monitor: 2, errore: 1, manuale: 1, recente: 0, vecchio: 0, fondo: 0 } as Record<Priorita, number>,
+  tentativiErrore: { monitor: 1, errore: 1, manuale: 1, recente: 0, vecchio: 0, fondo: 0 } as Record<Priorita, number>,
 };
 
 interface Lavoro {
   account: string; priorita: Priorita; fn: (signal: AbortSignal) => Promise<EsitoChiamata>;
-  entrata: number; tentativi429: number; tentativiErrore: number;
+  entrata: number; tentativi429: number; tentativiErrore: number; concluso?: boolean;
   risolvi: (e: EsitoChiamata) => void; rifiuta: (e: any) => void; timerAttesa?: unknown;
 }
 interface StatoAccount {
   code: Record<Priorita, Lavoro[]>; inCorso: number; prossimoSlot: number; pausaFondoFino: number; pausaTuttiFino: number;
-  consecutivi429: number; timer?: unknown; slotDaUltimoAffamato: number;
+  consecutivi429: number; timer?: unknown; slotDaUltimoAffamato: number; ultimoUso: number;
 }
 type Metriche = { inviate: number; ok: number; r429: number; errori: number; scartate: number; scadute: number; attese: number[] };
 
@@ -77,8 +82,9 @@ export class GestoreAmazon {
   }
 
   /** Esegue fn rispettando priorità e limiti dell'account. fn riceve un AbortSignal (timeout) e restituisce status (+ Retry-After). */
-  esegui(account: string, priorita: Priorita, fn: (signal: AbortSignal) => Promise<EsitoChiamata>): Promise<EsitoChiamata> {
-    const st = this.stato(account);
+  esegui(account: string, prioritaRichiesta: PrioritaRichiesta, fn: (signal: AbortSignal) => Promise<EsitoChiamata>): Promise<EsitoChiamata> {
+    const priorita = normalizza(prioritaRichiesta);
+    const st = this.stato(account); st.ultimoUso = this.o.orologio.now();
     const coda = st.code[priorita];
     if (coda.length >= this.o.limiteCoda[priorita]) {
       this.m(account, priorita).scartate++;
@@ -111,11 +117,29 @@ export class GestoreAmazon {
     return n;
   }
 
+  /** Dimensioni interne (per i test di memoria). */
+  dimensioni() { let metriche = 0; for (const m of this.metr.values()) metriche += m.attese.length; return { account: this.account.size, chiaviMetriche: this.metr.size, campioniAttesa: metriche }; }
+
   private stato(account: string): StatoAccount {
     let st = this.account.get(account);
-    if (!st) { st = { code: { monitor: [], manuale: [], prezzi: [], fondo: [] }, inCorso: 0, prossimoSlot: 0, pausaFondoFino: 0, pausaTuttiFino: 0, consecutivi429: 0, slotDaUltimoAffamato: 0 }; this.account.set(account, st); }
+    if (!st) {
+      this.pulisci();
+      st = { code: { monitor: [], errore: [], manuale: [], recente: [], vecchio: [], fondo: [] }, inCorso: 0, prossimoSlot: 0, pausaFondoFino: 0, pausaTuttiFino: 0, consecutivi429: 0, slotDaUltimoAffamato: 0, ultimoUso: this.o.orologio.now() };
+      this.account.set(account, st);
+    }
     return st;
   }
+  // Account inattivi da oltre 1 h (code vuote, nulla in corso, nessun timer) e loro metriche: rimossi. Massimo MAX_ACCOUNT stati.
+  private pulisci() {
+    const ora = this.o.orologio.now();
+    for (const [k, st] of this.account) {
+      const vuoto = st.inCorso === 0 && st.timer === undefined && PRIORITA.every(p => !st.code[p].length);
+      if (vuoto && (ora - st.ultimoUso > 3600_000 || this.account.size >= GestoreAmazon.MAX_ACCOUNT)) {
+        this.account.delete(k); for (const p of PRIORITA) this.metr.delete(`${k}·${p}`);
+      }
+    }
+  }
+  static MAX_ACCOUNT = 200;
   private m(account: string, p: Priorita): Metriche {
     const k = `${account}·${p}`; let m = this.metr.get(k);
     if (!m) { m = { inviate: 0, ok: 0, r429: 0, errori: 0, scartate: 0, scadute: 0, attese: [] }; this.metr.set(k, m); }
@@ -127,7 +151,7 @@ export class GestoreAmazon {
   // invecchiamentoMs ("affamata") riceve uno slot ogni quotaAffamati, così nessuna attesa è infinita e il Monitor mantiene
   // comunque almeno (quota−1)/quota delle chiamate anche sotto sovraccarico.
   private scegli(st: StatoAccount, ora: number): Lavoro | null {
-    const disponibili = PRIORITA.filter(p => st.code[p].length && !((p === 'prezzi' || p === 'fondo') && ora < st.pausaFondoFino));
+    const disponibili = PRIORITA.filter(p => st.code[p].length && !(CEDONO.includes(p) && ora < st.pausaFondoFino));
     if (!disponibili.length) return null;
     const migliore = st.code[disponibili[0]][0];
     if (st.slotDaUltimoAffamato >= this.o.quotaAffamati - 1) {
@@ -144,11 +168,12 @@ export class GestoreAmazon {
     if (st.timer !== undefined) return;
     const ora = this.o.orologio.now();
     if (st.inCorso >= this.o.maxInCorsoPerAccount) return;
+    if (!PRIORITA.some(p => st.code[p].length)) return;   // nessun lavoro: nessun timer inutile
     const pronto = Math.max(st.prossimoSlot, st.pausaTuttiFino, this.o.tpsGlobale ? this.prossimoGlobale : 0);
     if (pronto > ora) { st.timer = this.o.orologio.setTimeout(() => { st.timer = undefined; this.pianifica(account); }, pronto - ora); return; }
     const l = this.scegli(st, ora);
     if (!l) {
-      // tutto in pausa (solo fondo/prezzi durante una pausa): riprova alla fine della pausa
+      // tutto in pausa (solo livelli che cedono il posto): riprova alla fine della pausa
       if (this.inCoda(account) && st.pausaFondoFino > ora) st.timer = this.o.orologio.setTimeout(() => { st.timer = undefined; this.pianifica(account); }, st.pausaFondoFino - ora);
       return;
     }
@@ -161,16 +186,35 @@ export class GestoreAmazon {
     this.pianifica(account);
   }
 
+  private rimetti(st: StatoAccount, l: Lavoro) {
+    // ritentativo: torna in testa alla sua coda con una nuova attesa massima (mai bloccato per sempre)
+    l.concluso = false;
+    l.timerAttesa = this.o.orologio.setTimeout(() => {
+      const i = st.code[l.priorita].indexOf(l);
+      if (i >= 0) { st.code[l.priorita].splice(i, 1); this.m(l.account, l.priorita).scadute++; l.rifiuta(new ErroreGestore('attesa-scaduta', `ritentativo oltre ${this.o.attesaMaxMs[l.priorita]} ms (${l.priorita})`)); }
+    }, this.o.attesaMaxMs[l.priorita]);
+    st.code[l.priorita].unshift(l); this.pianifica(l.account);
+  }
+
   private avvia(st: StatoAccount, l: Lavoro, ora: number) {
     const mm = this.m(l.account, l.priorita);
-    if (l.tentativi429 === 0 && l.tentativiErrore === 0) { mm.attese.push(ora - l.entrata); if (mm.attese.length > 2000) mm.attese.shift(); }
+    if (l.tentativi429 === 0 && l.tentativiErrore === 0) { mm.attese.push(ora - l.entrata); if (mm.attese.length > 2000) mm.attese.splice(0, mm.attese.length - 2000); }
     mm.inviate++;
     const ctrl = new AbortController();
-    const tmo = this.o.orologio.setTimeout(() => ctrl.abort(new Error('timeout')), this.o.timeoutMs);
+    // Fine del lavoro: una sola volta (risposta, errore o timeout). Il timeout libera lo slot anche se fn ignora il segnale:
+    // l'esito arrivato dopo viene ignorato.
+    const chiudi = () => { if (l.concluso) return false; l.concluso = true; this.o.orologio.clearTimeout(tmo); st.inCorso--; st.ultimoUso = this.o.orologio.now(); return true; };
+    const errore = (e: any, timeout: boolean) => {
+      mm.errori++;
+      if (l.tentativiErrore < this.o.tentativiErrore[l.priorita]) { l.tentativiErrore++; this.rimetti(st, l); return; }
+      l.rifiuta(timeout ? new ErroreGestore('timeout', `timeout dopo ${this.o.timeoutMs} ms`) : e);
+      this.pianifica(l.account);
+    };
+    const tmo = this.o.orologio.setTimeout(() => { ctrl.abort(new Error('timeout')); if (chiudi()) errore(null, true); }, this.o.timeoutMs);
     let esito: Promise<EsitoChiamata>;
     try { esito = l.fn(ctrl.signal); } catch (e) { esito = Promise.reject(e); }
     esito.then(r => {
-      this.o.orologio.clearTimeout(tmo); st.inCorso--;
+      if (!chiudi()) return;
       if (r.status === 429) {
         mm.r429++; st.consecutivi429++;
         // Retry-After se presente, altrimenti 1 s × 2^(n−1) (max 60 s) con variazione casuale ±50%
@@ -178,24 +222,18 @@ export class GestoreAmazon {
         const attesa = r.retryAfterS != null ? base : base * (0.5 + this.o.casuale());
         const adesso = this.o.orologio.now();
         st.pausaTuttiFino = Math.max(st.pausaTuttiFino, adesso + attesa);
-        st.pausaFondoFino = Math.max(st.pausaFondoFino, adesso + attesa * 4);     // il fondo cede il posto più a lungo
-        if (l.tentativi429 < this.o.tentativi429[l.priorita]) { l.tentativi429++; st.code[l.priorita].unshift(l); this.pianifica(l.account); return; }
+        st.pausaFondoFino = Math.max(st.pausaFondoFino, adesso + attesa * 4);     // i livelli bassi cedono il posto più a lungo
+        if (l.tentativi429 < this.o.tentativi429[l.priorita]) { l.tentativi429++; this.rimetti(st, l); return; }
         l.risolvi(r);
       } else {
         st.consecutivi429 = 0;
         if (r.status >= 500 && l.tentativiErrore < this.o.tentativiErrore[l.priorita]) {
-          l.tentativiErrore++; mm.errori++; st.code[l.priorita].unshift(l); this.pianifica(l.account); return;
+          l.tentativiErrore++; mm.errori++; this.rimetti(st, l); return;
         }
         if (r.status >= 200 && r.status < 300) mm.ok++; else mm.errori++;
         l.risolvi(r);
       }
       this.pianifica(l.account);
-    }, e => {
-      this.o.orologio.clearTimeout(tmo); st.inCorso--; mm.errori++;
-      const timeout = ctrl.signal.aborted;
-      if (l.tentativiErrore < this.o.tentativiErrore[l.priorita]) { l.tentativiErrore++; st.code[l.priorita].unshift(l); this.pianifica(l.account); return; }
-      l.rifiuta(timeout ? new ErroreGestore('timeout', `timeout dopo ${this.o.timeoutMs} ms`) : e);
-      this.pianifica(l.account);
-    });
+    }, e => { if (chiudi()) errore(e, ctrl.signal.aborted); });
   }
 }
