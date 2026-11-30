@@ -64,6 +64,12 @@ export default withErrorHandler(async (req, res) => {
     }
 
     const normalized = channel.trim().replace(/^https?:\/\/t\.me\//, '@').replace(/^t\.me\//, '@');
+    // profilo di un canale eliminato dal pannello: nessuna associazione né profilo ricreati
+    if (userId !== baseUserId) {
+      const { canaleBloccatoDaEliminazione } = await import('../../lib/canaliConfigurati.js');
+      const bloccato = await canaleBloccatoDaEliminazione(sql, userId);
+      if (bloccato) return res.status(409).json({ error: `Il canale ${bloccato} è stato eliminato dal pannello di amministrazione` });
+    }
 
     const [row] = await sql<{ id: string }[]>`
       INSERT INTO tg_monitor_channels (id, user_id, channel)

@@ -1,5 +1,5 @@
 import sql from '../../lib/db.js';
-import { statoProfilo } from '../../lib/canaliConfigurati.js';
+import { statoProfilo, firmaGenerazione } from '../../lib/canaliConfigurati.js';
 import { internalHeaders } from '../../lib/internalAuth.js';
 import { TelegramClient, Api } from 'telegram';
 import { StringSession } from 'telegram/sessions/index.js';
@@ -832,6 +832,8 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
     return;
   }
   rinviiVerifica.delete(urlDedupKey);
+  // generazione del canale all'inizio: se il canale viene eliminato (e magari riaggiunto) mentre lavoriamo, la coda rifiuta la bozza
+  const firmaCanale = firmaGenerazione(userId, destChannel);
 
   // Se autopost è disabilitato nel profilo, non salvare nulla. Fallback al profilo base se secondario senza settings.
   const [settingsRow] = await sql<{ data: unknown }[]>`SELECT data FROM settings WHERE user_id = ${profileId}`.catch(() => []);
@@ -1098,7 +1100,7 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
   });
   let queueRes!: Response;
   for (let tentativo = 0; tentativo < 3; tentativo++) {
-    queueRes = await fetch(`http://localhost:${serverPort}/api/autopost`, { method: 'POST', headers, redirect: 'error', body: queueBody });
+    queueRes = await fetch(`http://localhost:${serverPort}/api/autopost`, { method: 'POST', headers: { ...headers, 'x-generazione-canale': firmaCanale }, redirect: 'error', body: queueBody });
     if (queueRes.status < 500) break;
     await queueRes.text().catch(() => '');
     await new Promise(r => setTimeout(r, [2000, 5000, 0][tentativo]));

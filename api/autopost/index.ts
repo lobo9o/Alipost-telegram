@@ -2,7 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
 import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
 import { withErrorHandler, allowMethods, requireUserId, isInternalRequest } from '../_utils.js';
-import { conCanaleConfigurato } from '../../lib/canaliConfigurati.js';
+import { conCanaleConfigurato, generazioneValida } from '../../lib/canaliConfigurati.js';
 import { checkAndMarkHistoricalLow } from '../_historicalLow.js';
 import { checkPostPrice } from '../_priceCheck.js';
 import { conPriorita } from '../../lib/amazonContesto.js';
@@ -89,6 +89,8 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   // Salviamo generatedImage nel DB — serve al cron per pubblicare con overlay
   // Viene strippato solo dalla risposta GET per non appesantire il polling
   await checkAndMarkHistoricalLow(userId, postsForDb);
+  // Lavoro partito prima di un'eliminazione (anche se il canale è stato riaggiunto): bozza rifiutata
+  if (!generazioneValida(req.headers['x-generazione-canale'] as string | undefined)) { res.status(409).json({ error: 'Canale eliminato durante l\'elaborazione' }); return; }
   // Solo se il canale di destinazione è ancora configurato (stesso lock dell'eliminazione dal pannello)
   const inserite = await conCanaleConfigurato(sql, userId, destChannel ?? null, tx => tx`
     INSERT INTO autopost_queue (id, user_id, posts, status, scheduled, silenzioso, immediate, dest_channel)

@@ -1,5 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { preparaEliminazione } from '../../lib/canaliConfigurati.js';
+import { preparaEliminazione, canaleBloccatoDaEliminazione } from '../../lib/canaliConfigurati.js';
 import sql from '../../lib/db.js';
 import { withErrorHandler, allowMethods, requireUserId, isInternalRequest } from '../_utils.js';
 import { stripAdminOnlyFields, keepAdminFieldsSql } from '../../lib/adminFields.js';
@@ -166,12 +166,23 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   // Canali tolti dall'elenco: nessun nuovo invio verso di loro e attesa di quelli già partiti (i dati restano: OFF/rimozione
   // dall'elenco non cancella nulla; la cancellazione definitiva è il cestino del pannello). Lock condiviso: un salvataggio non si
   // intreccia con un'eliminazione in corso (e la riaggiunta di un canale appena eliminato avviene dopo, su dati puliti).
+  // Un canale eliminato dal pannello non può essere ricreato da un salvataggio (anche obsoleto, es. Mini App aperta da prima)
+  const eliminato = await canaleBloccatoDaEliminazione(sql, userId, channels);
+  if (eliminato) {
+    res.status(409).json({ error: `Il canale ${eliminato} è stato eliminato dal pannello di amministrazione. Ricarica la configurazione; per usarlo di nuovo va prima riammesso dall'amministratore.` });
+    return;
+  }
   const [prima] = await sql`SELECT data FROM settings WHERE user_id = ${userId}`.catch(() => [] as any[]);
   const lettoPrima = leggiImpostazioni(prima?.data);
   const vecchi: string[] = lettoPrima.ok && Array.isArray(lettoPrima.data.channels) ? lettoPrima.data.channels.map(String) : [];
   const tolti = vecchi.filter(c => !channels.includes(c));
   const preparazioni = [] as { libera(): void }[];
   for (const c of tolti) preparazioni.push(await preparaEliminazione(userId.split(':')[0], c, 15_000));
+  if ((preparazioni as any[]).some(p => p.scaduta)) {
+    for (const p of preparazioni) p.libera();
+    res.status(409).json({ error: 'Una pubblicazione verso un canale che stai togliendo è ancora in corso: nessuna modifica salvata, riprova fra poco.' });
+    return;
+  }
   let scritte: any[] = [];
   try {
     await sql.begin(async (tx: any) => {

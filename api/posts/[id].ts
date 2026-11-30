@@ -3,6 +3,7 @@ import sql from '../../lib/db.js';
 import { verificaCanale, verificaMessaggio, rifiuta } from '../../lib/proprietaCanali.js';
 import { isInternalRequest, withErrorHandler, allowMethods, requireUserId } from '../_utils.js';
 import { provaBloccare, sblocca, chiaveMessaggio } from '../../lib/bloccoMessaggi.js';
+import { iniziaInvio } from '../../lib/canaliConfigurati.js';
 import { getProductEmoji } from '../_titleFormat.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
 import { esitoTelegram, chiusuraRegistrabile } from '../../lib/esitoTelegram.js';
@@ -921,6 +922,12 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
 
   const hasImage = post.image && post.image !== 'placeholder.jpg' && post.image.startsWith('http');
 
+  // Il canale scelto (anche quello passato dalla Mini App) deve essere un canale configurato di questo utente: niente invii verso
+  // canali eliminati o di altri utenti. CHANNEL_OVERRIDE (sviluppo) resta come oggi.
+  const invioManuale = envChannelOverride ? null : await iniziaInvio(sql, userId, channel);
+  if (invioManuale === 'rimosso') { res.status(403).json({ error: 'Canale non configurato per questo profilo' }); return; }
+  if (invioManuale === 'sconosciuto') { res.status(503).json({ error: 'Verifica del canale non riuscita, riprova' }); return; }
+  try {
   let tgRes: Response;
   if (generatedImage && typeof generatedImage === 'string' && generatedImage.startsWith('data:')) {
     const base64 = generatedImage.replace(/^data:image\/\w+;base64,/, '');
@@ -980,4 +987,5 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   }
 
   res.json({ ok: true, messageId, chatId });
+  } finally { if (invioManuale && typeof invioManuale !== 'string') invioManuale.fine(); }
 });

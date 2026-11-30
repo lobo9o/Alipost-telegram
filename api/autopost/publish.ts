@@ -2110,7 +2110,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
 
       // Ultimo controllo del canale PRIMA dell'invio (effetto esterno). L'invio resta registrato fino alla registrazione nel
       // database: un'eliminazione dal pannello lo attende invece di lasciare dati orfani. Nessuna transazione aperta durante la rete.
-      var invioAperto: { fine(): void } | null = null;   // var: visibile anche nel catch
+      var invioAperto: { fine(): void; valida(): boolean } | null = null;   // var: visibile anche nel catch
       if (!channelOverride) {
         const inv = await iniziaInvio(sql, userId, destCh ?? null);
         if (inv === 'rimosso') {
@@ -2121,7 +2121,10 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
         invioAperto = inv;
       }
 
+      // fase dell'invio: se la richiesta parte ma la risposta si perde (rete, timeout), il messaggio potrebbe essere già nel canale
+      var faseInvio: 'prima' | 'inviata' | 'risposta' = 'prima';
       let tgRes: Response;
+      faseInvio = 'inviata';
       if (hasGeneratedImage) {
         const base64Data = String(post.generatedImage).replace(/^data:image\/\w+;base64,/, '');
         const buffer = Buffer.from(base64Data, 'base64');
@@ -2161,6 +2164,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       }
 
       const tgData = await tgRes.json() as { ok: boolean; result?: { message_id: number; chat?: { id: number } }; description?: string };
+      faseInvio = 'risposta';
       console.log('[autopost]', channel, hasGeneratedImage ? 'genImg' : hasUrlImage ? 'urlImg' : 'text', tgRes.status, tgData.ok ? 'ok' : tgData.description);
       if (!tgData.ok) throw new Error(`Telegram: ${tgData.description ?? 'errore sconosciuto'}`);
 
@@ -2200,7 +2204,11 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       const pubTitle = isMulti ? `Post multiplo (${postsArr.length} prodotti)` : (post.title ?? '');
       await ensureReplyMarkupCol();
       const postReg = post!;   // il callback della transazione non eredita il restringimento del tipo
-      const registrato = await conCanaleConfigurato(sql, userId, destCh ?? null, tx => tx`
+      // la registrazione avviene solo se il canale non è stato eliminato (o eliminato e riaggiunto) durante l'invio; fino a 3 tentativi
+      let registrato: unknown = undefined;
+      for (let tentativoReg = 0; tentativoReg < 3; tentativoReg++) {
+      if (invioAperto && !invioAperto.valida()) { registrato = null; break; }
+      registrato = await conCanaleConfigurato(sql, userId, destCh ?? null, tx => tx`
         INSERT INTO published_posts (
           id, user_id, emoji, title, image,
           original_price, discounted_price, discount_percent,
@@ -2223,7 +2231,11 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
           is_multi = EXCLUDED.is_multi,
           multi_items = EXCLUDED.multi_items,
           reply_markup = COALESCE(EXCLUDED.reply_markup, published_posts.reply_markup)
-      `).catch((e: any) => { console.error('[autopost] published_posts insert error:', e?.message); return undefined; });
+      `).catch((e: any) => { console.error(`[autopost] registrazione del post (tentativo ${tentativoReg + 1}/3) non riuscita:`, e?.message); return undefined; });
+      if (registrato !== undefined) break;
+      await new Promise(r => setTimeout(r, [1000, 3000, 0][tentativoReg]));
+      }
+      if (registrato === undefined) console.error(`[autopost] ${userId}: messaggio pubblicato ma NON registrato dopo 3 tentativi (nessun controllo prezzi): ${post?.id}`);
       if (registrato === null) console.warn(`[autopost] ${userId}: canale ${destCh ?? '(principale)'} eliminato durante la pubblicazione — messaggio non registrato (nessun controllo prezzi)`);
       invioAperto?.fine();
 
@@ -2260,6 +2272,13 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       // eslint-disable-next-line @typescript-eslint/ban-ts-comment
       // @ts-ignore — var dichiarata nel try: può non essere ancora assegnata
       if (typeof invioAperto !== 'undefined' && invioAperto) invioAperto.fine();
+      // Richiesta partita ma risposta persa: il messaggio potrebbe essere già pubblicato → NON si ripubblica (niente doppioni),
+      // la bozza passa a "incerto" (visibile e recuperabile a mano). Prima dell'invio o con risposta di errore → di nuovo in coda.
+      // @ts-ignore — var dichiarata nel try
+      if (typeof faseInvio !== 'undefined' && faseInvio === 'inviata') {
+        console.error(`[autopost] ${userId}: esito dell'invio sconosciuto (${msg}) — bozza ${queueItem.id} segnata "incerto", non ripubblicata`);
+        await sql`UPDATE autopost_queue SET status = 'incerto' WHERE id = ${queueItem.id}`.catch(() => {});
+      } else
       // Ripristina a draft per il prossimo ciclo (una bozza rimossa perché il canale è stato eliminato resta rimossa: 0 righe)
       await sql`UPDATE autopost_queue SET status = 'draft' WHERE id = ${queueItem.id}`.catch(() => {});
     }

@@ -1,7 +1,7 @@
 import { safeEqual } from '../_utils.js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
-import { eliminaCanale, preparaEliminazione } from '../../lib/canaliConfigurati.js';
+import { eliminaCanale, preparaEliminazione, nuovaGenerazione, riammettiCanale, canaliEliminatiDi } from '../../lib/canaliConfigurati.js';
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 
@@ -132,8 +132,10 @@ async function getData() {
 
       const stats = statsMap.get(rootId) as any;
 
+      const rigaRadice = profiles.find((p: any) => String(p.user_id) === rootId);
       return {
         rootId,
+        canaliEliminati: Object.keys(canaliEliminatiDi(rigaRadice?.data)),
         blocked: blockedMap.get(rootId) ?? false,
         channels: channelEntries,
         totalPosts: stats?.total ?? 0,
@@ -331,6 +333,9 @@ function renderDashboard(data){
       ? \`<button class="btn-sm btn-green" onclick="toggleBlock('\${u.rootId}', false)">✅ Sblocca</button>\`
       : \`<button class="btn-sm btn-warn" onclick="toggleBlock('\${u.rootId}', true)">🚫 Blocca</button>\`;
 
+    const elimHtml = (u.canaliEliminati || []).length
+      ? \`<div style="font-size:12px;color:#a0aec0;margin:6px 0">Canali eliminati (non ricreabili automaticamente): \${u.canaliEliminati.map(c => \`<span style="margin-right:8px">\${esc(c)} <button class="btn-sm" onclick="riammetti('\${u.rootId}','\${esc(c)}')">Consenti di nuovo</button></span>\`).join('')}</div>\`
+      : '';
     const chHtml = u.channels.length === 0
       ? '<div class="no-ch">Nessun canale configurato</div>'
       : u.channels.map(ch => {
@@ -371,7 +376,7 @@ function renderDashboard(data){
           <button class="btn-sm btn-danger" onclick="deleteUser('\${u.rootId}')">🗑️</button>
         </div>
       </div>
-      <div class="ch-list">\${chHtml}</div>
+      <div class="ch-list">\${chHtml}</div>\${elimHtml}
       \${u.firstAt||u.lastAt ? \`<div class="meta-dates">
         \${u.firstAt?\`<span>Primo: \${fmt(u.firstAt)}</span>\`:''}
         \${u.lastAt?\`<span>Ultimo: \${fmt(u.lastAt)}</span>\`:''}
@@ -410,6 +415,12 @@ async function removeChannel(profileId, channelId, channelName){
   const r = await api('delete_channel', { profileId, channelId, conferma: scritto.trim() });
   if(r?.ok){ showToast(r.condiviso ? 'Canale tolto dal profilo (ancora usato da un altro profilo: dati conservati)' : 'Canale eliminato definitivamente'); loadData(); }
   else showToast(r?.error || 'Errore', true);
+}
+
+async function riammetti(rootId, channelId){
+  if(!confirm(\`Consentire di nuovo il canale \${channelId}? Potrà essere aggiunto di nuovo (senza i dati eliminati).\`)) return;
+  const r = await api('riammetti_canale', { rootId, channelId });
+  if(r?.ok){ showToast('Canale riammesso'); loadData(); } else showToast(r?.error || 'Errore', true);
 }
 
 /* ── Settings modal ──────────────────────────── */
@@ -633,6 +644,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       if (!rootId) { res.status(400).json({ error: 'rootId mancante' }); return; }
       // Stesse garanzie del cestino: stop ai nuovi invii dell'utente, attesa di quelli in corso, una transazione con lock esclusivo
       const prep = await preparaEliminazione(rootId, '*');
+      if (prep.scaduta) {
+        prep.libera();
+        res.status(409).json({ error: 'Eliminazione annullata: una pubblicazione di questo utente è ancora in corso. Nessun dato è stato modificato: riprova fra qualche minuto.' });
+        return;
+      }
       try {
         await sql.begin(async (tx: any) => {
           await tx`SELECT pg_advisory_xact_lock(hashtext(${'postdealbot:canali:' + rootId}))`;
@@ -641,9 +657,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           await tx`DELETE FROM autopost_queue WHERE user_id = ${rootId} OR user_id LIKE ${rootId + ':%'}`;
           await tx`DELETE FROM tg_monitor_channels WHERE user_id = ${rootId} OR user_id LIKE ${rootId + ':%'}`;
         });
+        nuovaGenerazione(rootId, '*');
       } finally { prep.libera(); }
       try { const { reloadUser } = await import('../tg-monitor/worker.js'); reloadUser(rootId); } catch {}
       res.json({ ok: true });
+      return;
+    }
+
+    // ── Riammetti un canale eliminato (toglie il segno: il canale si può aggiungere di nuovo, senza dati vecchi) ──
+    if (action === 'riammetti_canale') {
+      const rootId = String(body.rootId ?? ''); const channelId = String(body.channelId ?? '');
+      if (!rootId || !channelId) { res.status(400).json({ error: 'rootId/channelId mancanti' }); return; }
+      res.json({ ok: await riammettiCanale(sql, rootId, channelId) });
       return;
     }
 
@@ -656,9 +681,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       if (String(body.conferma ?? '') !== channelId) { res.status(400).json({ error: 'Conferma mancante: riscrivi l\'ID del canale' }); return; }
       // 1) blocca nuovi invii verso il canale e attende quelli già partiti (max 60 s); 2) eliminazione nel database
       const prep = await preparaEliminazione(profileId.split(':')[0], channelId);
+      if (prep.scaduta) {
+        // un invio verso il canale non è terminato entro 60 s: NON si considera concluso → eliminazione annullata, nulla cambiato
+        prep.libera();
+        console.warn(`[admin] eliminazione ${channelId} annullata: invio Telegram ancora in corso dopo 60 s`);
+        res.status(409).json({ error: 'Eliminazione annullata: una pubblicazione verso questo canale è ancora in corso. Nessun dato è stato modificato: riprova fra qualche minuto.' });
+        return;
+      }
       let esito;
       try { esito = await eliminaCanale(sql, profileId, channelId); } finally { prep.libera(); }
-      if (prep.scaduta) console.warn(`[admin] eliminazione ${channelId}: un invio non si è concluso entro 60 s (procedo; la registrazione verrà rifiutata)`);
       if (!esito.trovato) { res.status(404).json({ error: 'Profilo non trovato' }); return; }
       console.log(`[admin] canale ${channelId} eliminato da ${profileId}: ${esito.condiviso ? 'ancora configurato altrove, dati conservati' : JSON.stringify(esito.righe)}`);
       // il Monitor smette subito di ascoltare per quel canale (le richieste già partite si fermano al controllo del canale)

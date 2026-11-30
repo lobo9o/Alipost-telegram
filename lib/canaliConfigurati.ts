@@ -85,17 +85,16 @@ const attese: (() => void)[] = [];
 const segnala = () => { for (const f of attese.splice(0)) f(); };
 const bloccato = (root: string, ch: string | null) => inEliminazione.has(chiaveInvio(root, ch)) || inEliminazione.has(chiaveInvio(root, '*'));
 
-export interface Invio { fine(): void }
+export interface Invio { fine(): void; /** false se il canale è stato eliminato (anche se poi riaggiunto) dopo l'inizio */ valida(): boolean; generazione: number }
 /** Registra un effetto esterno verso il canale. null = non eseguire (rimosso o in eliminazione); 'sconosciuto' = riprovare più tardi. */
 export async function iniziaInvio(db: Db, userId: string, destChannel: string | null | undefined): Promise<Invio | 'rimosso' | 'sconosciuto'> {
   const root = radiceDi(userId), ch = destChannel ?? canaleDi(userId);
   if (bloccato(root, ch)) return 'rimosso';
   const k = chiaveInvio(root, ch);
   inviiInCorso.set(k, (inviiInCorso.get(k) ?? 0) + 1);
+  const gen = generazione(root, ch);
   let chiuso = false;
-  const invio: Invio = { fine() { if (chiuso) return; chiuso = true; clearTimeout(scadenza); const n = (inviiInCorso.get(k) ?? 1) - 1; if (n <= 0) inviiInCorso.delete(k); else inviiInCorso.set(k, n); segnala(); } };
-  // sicurezza: un invio dimenticato aperto (eccezione a metà) si chiude da solo dopo 2 minuti
-  const scadenza = setTimeout(() => invio.fine(), 120_000); (scadenza as any).unref?.();
+  const invio: Invio = { fine() { if (chiuso) return; chiuso = true; const n = (inviiInCorso.get(k) ?? 1) - 1; if (n <= 0) inviiInCorso.delete(k); else inviiInCorso.set(k, n); segnala(); }, valida: () => generazione(root, ch) === gen, generazione: gen };
   const st = await statoProfilo(db, userId, destChannel);
   if (st !== 'configurato' || bloccato(root, ch)) { invio.fine(); return st === 'sconosciuto' ? 'sconosciuto' : 'rimosso'; }
   return invio;
@@ -112,6 +111,25 @@ export async function preparaEliminazione(root: string, channel: string, maxAtte
   }
   return { inviiAttesi: iniziali, scaduta, libera() { const n = (inEliminazione.get(k) ?? 1) - 1; if (n <= 0) inEliminazione.delete(k); else inEliminazione.set(k, n); } };
 }
+// ── Generazioni (per processo): ogni eliminazione di un canale ne aumenta il numero. Un lavoro partito prima (Monitor,
+// pubblicazione) porta con sé la generazione iniziale e non può più scrivere se è cambiata, anche se il canale è stato
+// riaggiunto nel frattempo. Mappa limitata (solo canali eliminati, max 1.000 voci).
+const generazioni = new Map<string, number>();
+export function generazione(root: string, ch: string | null): number {
+  return (generazioni.get(chiaveInvio(root, ch)) ?? 0) + (generazioni.get(chiaveInvio(root, '*')) ?? 0);
+}
+export function nuovaGenerazione(root: string, ch: string | '*') {
+  const k = chiaveInvio(root, ch);
+  if (!generazioni.has(k) && generazioni.size >= 1000) generazioni.delete(generazioni.keys().next().value as string);
+  generazioni.set(k, (generazioni.get(k) ?? 0) + 1);
+}
+/** "radice|canale|generazione" per le richieste interne (es. Monitor → /api/autopost). */
+export const firmaGenerazione = (userId: string, ch: string | null | undefined) => { const r = radiceDi(userId), c = ch ?? canaleDi(userId); return `${r}|${c ?? ''}|${generazione(r, c)}`; };
+export function generazioneValida(firma: string | undefined | null): boolean {
+  if (!firma) return true;                       // richieste senza firma (Mini App): nessun vincolo
+  const [r, c, g] = String(firma).split('|'); return generazione(r, c || null) === Number(g);
+}
+
 export function _statoInvii() { return { inCorso: inviiInCorso.size, inEliminazione: inEliminazione.size, attese: attese.length }; }
 
 /**
@@ -152,6 +170,20 @@ export function filtroPostConfiguratiTutti(sql: Db, alias = 'published_posts') {
   )`;
 }
 
+/** Canali eliminati dal cestino: data.canaliEliminati { canale: ISO } nel profilo principale (campo amministrativo). */
+export function canaliEliminatiDi(dataPrincipale: unknown): Record<string, string> {
+  const d = leggi(dataPrincipale).canaliEliminati; return d && typeof d === 'object' ? d as Record<string, string> : {};
+}
+/** Un salvataggio o un'aggiunta automatica non può ricreare un canale eliminato finché l'admin non lo riammette. */
+export async function canaleBloccatoDaEliminazione(db: Db, userId: string, channels: string[] = []): Promise<string | null> {
+  const root = radiceDi(userId);
+  const [r] = await db`SELECT data FROM settings WHERE user_id = ${root}`;
+  const elim = canaliEliminatiDi(r?.data);
+  const ch = canaleDi(userId);
+  for (const c of [...(ch ? [ch] : []), ...channels.map(String)]) if (elim[c]) return c;
+  return null;
+}
+
 export interface EsitoEliminazione { trovato: boolean; condiviso?: boolean; profiloEliminato?: boolean; righe: Record<string, number> }
 
 /**
@@ -167,7 +199,7 @@ export interface EsitoEliminazione { trovato: boolean; condiviso?: boolean; prof
  */
 export async function eliminaCanale(db: Db, profileId: string, channelId: string): Promise<EsitoEliminazione> {
   const root = radiceDi(profileId); const K = `${root}:${channelId}`;
-  return db.begin(async (tx: Db) => {
+  const esito: EsitoEliminazione = await db.begin(async (tx: Db) => {
     await tx`SELECT pg_advisory_xact_lock(hashtext(${chiaveLock(root)}))`;
     const righe: Record<string, number> = {};
     // Riga bloccata (FOR UPDATE) e scrittura comunque condizionata al valore letto: nessuna modifica contemporanea persa
@@ -187,8 +219,16 @@ export async function eliminaCanale(db: Db, profileId: string, channelId: string
     }
     if (!scritto) throw new Error('impostazioni modificate di continuo durante l\'eliminazione: riprova');
     if (K !== profileId) righe.settings = (await tx`DELETE FROM settings WHERE user_id = ${K} RETURNING 1`).length;
+
     // ancora configurato altrove (stesso canale in un altro profilo dello stesso utente)? → dati condivisi, ci si ferma qui
     if (await canaleConfigurato(tx, root, channelId)) return { trovato: true, condiviso: true, profiloEliminato, righe };
+    // (solo se il canale non è più configurato altrove) segno persistente dell'eliminazione nel profilo principale (campo amministrativo: un salvataggio dell'utente non lo toglie)
+    await tx`UPDATE settings SET data = jsonb_set(
+        CASE WHEN jsonb_typeof(data) = 'object' THEN data ELSE '{}'::jsonb END,
+        '{canaliEliminati}',
+        COALESCE(CASE WHEN jsonb_typeof(data) = 'object' THEN data -> 'canaliEliminati' END, '{}'::jsonb) || jsonb_build_object(${channelId}::text, now()::text),
+        true), updated_at = NOW()
+      WHERE user_id = ${root}`;
 
     const del = async (nome: string, q: Promise<any[]>) => { righe[nome] = (righe[nome] ?? 0) + (await q).length; };
     // configurazioni del profilo del canale non usate da altri profili (id citato in altre righe = condiviso)
@@ -212,4 +252,13 @@ export async function eliminaCanale(db: Db, profileId: string, channelId: string
       OR (user_id = ${root} AND (chat_id::text = ${channelId} OR dest_channel = ${channelId})) RETURNING 1`);
     return { trovato: true, condiviso: false, profiloEliminato, righe };
   });
+  if (esito.trovato) nuovaGenerazione(root, channelId);   // i lavori partiti prima non possono più scrivere
+  return esito;
+}
+
+/** Admin: consente di nuovo un canale eliminato (toglie il segno); il canale riparte senza dati vecchi. */
+export async function riammettiCanale(db: Db, root: string, channelId: string): Promise<boolean> {
+  const r = await db`UPDATE settings SET data = data #- ${['canaliEliminati', channelId]}::text[], updated_at = NOW()
+    WHERE user_id = ${root} AND jsonb_typeof(data) = 'object' AND (data -> 'canaliEliminati') ? ${channelId} RETURNING 1`;
+  return r.length > 0;
 }
