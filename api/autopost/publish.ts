@@ -1108,6 +1108,8 @@ let migrationDone = false;
 
 // Lock in-memory per userId: evita doppia pubblicazione quando due cron run si sovrappongono
 const publishingUsers = new Set<string>();
+// Passaggio dei soli controlli prezzi (frequenza adattiva): guardia separata, così non ritarda le pubblicazioni.
+const controlliInCorso = new Set<string>();
 
 // Legge config template dal DB e applica la migration store→storeAmazon/storeAliexpress
 export function parseTemplateCfg(row: any): Record<string, any> | null {
@@ -1122,6 +1124,7 @@ export function parseTemplateCfg(row: any): Record<string, any> | null {
 }
 
 export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) => {
+  const soloControlli = String((req.query as any)?.soloControlli ?? '') === '1';
   // Solo i processi interni del server o una chiamata con CRON_SECRET
   if (!isAuthorizedJob(req)) {
     res.status(401).json({ error: 'unauthorized' }); return;
@@ -1198,8 +1201,9 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     if (!cfg.attivo) { skipped.push(`${userId}: disabled`); continue; }
 
     // Lock per-userId: evita doppia pubblicazione se due run cron si sovrappongono
-    if (publishingUsers.has(userId)) { skipped.push(`${userId}: run già in corso`); continue; }
-    publishingUsers.add(userId);
+    const guardia = soloControlli ? controlliInCorso : publishingUsers;
+    if (guardia.has(userId)) { skipped.push(`${userId}: run già in corso`); continue; }
+    guardia.add(userId);
     try {
     // Credenziali Amazon del profilo: quelle del master (anche per i canali secondari), altrimenti .env.
     const { creds: rowAmazonCreds, masterCfg: rowMasterCfg } = await resolveAmazonCreds(userId, cfg);
@@ -1226,6 +1230,8 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       continue;
     }
 
+    // Passaggio dei soli controlli prezzi: niente finestra oraria, intervallo di pubblicazione né pubblicazione.
+    if (!soloControlli) {
     // Controlla se c'è almeno un item immediate in coda — se sì, salta tutti i controlli di timing
     const [immediateItem] = await sql`
       SELECT id FROM autopost_queue
@@ -2184,6 +2190,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     }
 
     } // ← chiude: else (queueItem && post)
+    } // ← chiude: if (!soloControlli)
 
     // ── Controlla offerte scadute (max 3 per run, anche con coda vuota) ────────
     try {
@@ -2261,7 +2268,9 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       // Frequenza adattiva (PREZZI_FREQUENZA_ADATTIVA=on + colonna next_check_at): al posto delle due query a intervallo fisso,
       // i post DOVUTI per prossima scadenza di tutti i canali dell'utente, presi in carico con lease (nessun doppio controllo).
       const adattiva = frequenzaAdattivaAttiva() && await colonnaDisponibile(sql);
-      if (adattiva) {
+      // con la frequenza adattiva i controlli li fa SOLO il passaggio dedicato (ogni minuto, anche di notte)
+      if (adattiva && !soloControlli) toCheck = [];
+      else if (adattiva) {
         const ambito = secondaryPattern ? userId : userId;   // radice: tutti i suoi canali; secondario: solo i propri post
         // post nuovi o precedenti alla migrazione: prima scadenza (solo quelli per cui un controllo serve davvero)
         await sql`UPDATE published_posts SET next_check_at = published_at + (CASE WHEN custom_text ILIKE '%ERRORE%' THEN interval '1 minute' ELSE interval '15 minutes' END)
@@ -2523,7 +2532,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       console.warn('[autopost] check expired:', e instanceof Error ? e.message : e);
     }
 
-    } finally { publishingUsers.delete(userId); } // ← rilascia lock per-userId
+    } finally { guardia.delete(userId); } // ← rilascia lock per-userId
   }
 
   res.json({ ok: true, published, skipped, errors });

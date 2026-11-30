@@ -185,6 +185,13 @@ async function main() {
   });
 
   // Price watch per post con errore di prezzo: check ogni 2 minuti
+  // Frequenza adattiva dei controlli prezzi (spenta per impostazione predefinita): passaggio dedicato ogni minuto
+  cron.schedule('* * * * *', () => {
+    if (!['on', '1', 'true'].includes(String(process.env.PREZZI_FREQUENZA_ADATTIVA ?? '').toLowerCase())) return;
+    fetch(`http://localhost:${PORT}/api/autopost/publish?soloControlli=1`, { headers: cronHeaders(), redirect: 'error' })
+      .then(r => r.text()).catch(e => console.error('[cron controlli-prezzi]', e));
+  });
+
   cron.schedule('*/2 * * * *', () => {
     runPriceWatchCheck().catch(e => console.error('[cron price-watch]', e));
   });
