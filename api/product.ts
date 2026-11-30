@@ -7,7 +7,9 @@ import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { getProductEmoji, shortenTitle } from './_titleFormat.js';
-import { getCreatorsToken, creatorsFetch, noteCreatorsRetry, LEGACY_PACING_MS } from '../lib/amazonToken.js';
+import { getCreatorsToken, creatorsFetch, noteCreatorsRetry, LEGACY_PACING_MS, gestoreAttivo } from '../lib/amazonToken.js';
+import { conPriorita } from '../lib/amazonContesto.js';
+import { hasInternalToken } from '../lib/internalAuth.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -63,7 +65,8 @@ async function creatorsGetItem(
   };
 
   // Retry con backoff su 429 (rate limit)
-  const delays = [2000, 5000, 10000];
+  // con il gestore i ritentativi dopo 429 li fa lui (Retry-After/backoff): qui nessun ciclo aggiuntivo
+  const delays = gestoreAttivo() ? [] : [2000, 5000, 10000];
   for (let attempt = 0; attempt <= delays.length; attempt++) {
     if (attempt > 0) noteCreatorsRetry(credentialId, 'getItems');
     const res = await creatorsFetch(apiUrl, { method: 'POST', headers, body: JSON.stringify(requestBody) }, 'getItems', { pacingMs: attempt === 0 ? LEGACY_PACING_MS : 0 });
@@ -663,7 +666,7 @@ function pick(obj: unknown, ...keys: string[]): unknown {
   return undefined;
 }
 
-export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) => {
+async function gestisciProdotto(req: VercelRequest, res: VercelResponse) {
   if (!allowMethods(['POST'], req, res)) return;
   const userId = requireUserId(req, res);
   if (!userId) return;
@@ -1076,4 +1079,8 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   } else {
     res.status(400).json({ error: 'platform deve essere amazon o aliexpress' });
   }
-});
+}
+
+// Monitor Canali = richiesta interna del processo (token interno); altrimenti ricerca manuale dalla Mini App
+export default withErrorHandler((req: VercelRequest, res: VercelResponse) =>
+  conPriorita(hasInternalToken(req.headers as any) ? 'monitor' : 'manuale', () => gestisciProdotto(req, res)));

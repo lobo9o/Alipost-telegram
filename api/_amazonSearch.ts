@@ -1,6 +1,7 @@
 // Logica di ricerca Amazon condivisa tra amazon-deals e deals-cache
 import { upstreamDetail, redactSecrets } from '../lib/redact.js';
 import { getCreatorsToken, creatorsFetch } from '../lib/amazonToken.js';
+import { prioritaCorrente } from '../lib/amazonContesto.js';
 
 export { TOKEN_ENDPOINTS } from '../lib/amazonToken.js';
 
@@ -132,7 +133,7 @@ export async function searchOne(
       'User-Agent': 'creatorsapi-nodejs-sdk/1.2.0',
     },
     body: JSON.stringify(body),
-  }, 'searchItems');
+  }, 'searchItems', { priorita: prioritaCorrente() ?? 'fondo' });
   const text = await apiRes.text();
   const label = `${body.searchIndex ?? 'noIdx'} p${body.itemPage}`;
   console.log('[amazon-search]', label, apiRes.status, apiRes.ok ? redactSecrets(text.slice(0, 100)) : upstreamDetail(text));
@@ -207,7 +208,7 @@ export async function getItemsByAsins(
           'User-Agent': 'creatorsapi-nodejs-sdk/1.2.0',
         },
         body,
-      }, 'getItems');
+      }, 'getItems', { priorita: prioritaCorrente() ?? 'fondo' });
       if (!apiRes.ok) continue;
       const data = await apiRes.json() as any;
       const items = (data.itemsResult?.items ?? data.ItemsResult?.Items ?? []) as any[];

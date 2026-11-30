@@ -63,7 +63,7 @@ async function fetchAmazonPrices(
         partnerType: 'associates',
         resources: ['offersV2.listings.price'],
       }),
-    }, 'getItems', { pacingMs: LEGACY_PACING_MS });
+    }, 'getItems', { pacingMs: LEGACY_PACING_MS, priorita: 'manuale' });
     if (!res.ok) return {};
     const data = await res.json() as any;
     const items: any[] = data?.itemsResult?.items ?? data?.ItemsResult?.Items ?? [];

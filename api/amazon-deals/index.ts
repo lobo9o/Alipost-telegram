@@ -2,6 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { withErrorHandler, allowMethods, requireUserId } from '../_utils.js';
 import { getToken, runAmazonSearch, MARKETPLACE_DOMAINS, MARKETPLACE_CURRENCY, PAGES_PER_CATEGORY } from '../_amazonSearch.js';
 import sql from '../../lib/db.js';
+import { conPriorita } from '../../lib/amazonContesto.js';
 import { resolveAmazonCreds, searchLinkTag } from '../../lib/amazonCreds.js';
 
 async function saveToCache(userId: string, products: any[]): Promise<void> {
@@ -31,7 +32,7 @@ async function saveToCache(userId: string, products: any[]): Promise<void> {
   }
 }
 
-export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) => {
+async function gestisciRicerca(req: VercelRequest, res: VercelResponse) {
   if (!allowMethods(['GET'], req, res)) return;
   const userId = requireUserId(req, res);
   if (!userId) return;
@@ -85,4 +86,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     : products.length;
 
   res.json({ products, total, page: pageBlock });
-});
+}
+
+// Ricerca avviata dalla Mini App: priorità 'manuale' (sopra controlli prezzi e cache)
+export default withErrorHandler((req: VercelRequest, res: VercelResponse) => conPriorita('manuale', () => gestisciRicerca(req, res)));

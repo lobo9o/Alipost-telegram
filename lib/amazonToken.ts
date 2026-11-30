@@ -12,6 +12,8 @@
 // distinguere gli account si usa un'impronta (sha256 del client id, 8 caratteri).
 
 import crypto from 'crypto';
+import { GestoreAmazon, type PrioritaRichiesta } from './amazonGestore.js';
+import { prioritaCorrente } from './amazonContesto.js';
 import { upstreamDetail } from './redact.js';
 
 export const TOKEN_ENDPOINTS: Record<string, string> = {
@@ -195,7 +197,54 @@ export async function creatorsFetch(
   url: string,
   init: { method?: string; headers: Record<string, string>; body?: string },
   op: string,
-  opts: { pacingMs?: number } = {},
+  opts: { pacingMs?: number; priorita?: PrioritaRichiesta } = {},
+): Promise<Response> {
+  if (!gestoreAttivo()) return creatorsFetchDiretto(url, init, op, opts);
+  // Gestore centralizzato: priorità, ritmo per account (impronta della credenziale), 429/Retry-After, timeout.
+  // La pausa fissa LEGACY_PACING_MS non serve più: il ritmo lo decide il gestore.
+  const priorita = opts.priorita ?? prioritaCorrente() ?? (op === 'searchItems' ? 'fondo' : 'recente');
+  const auth = init.headers['Authorization'] ?? '';
+  const passed = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+  const ownerKey = tokenOwner.get(passed);
+  const account = (ownerKey ? cache.get(ownerKey)?.fp : undefined) ?? 'sconosc';
+  let risposta: Response | null = null;
+  await gestore().esegui(account, priorita, async signal => {
+    const r = await creatorsFetchDiretto(url, init, op, { signal });
+    risposta = r;
+    let retryAfterS: number | undefined;
+    if (r.status === 429) {
+      const h = Number(r.headers.get('retry-after'));
+      if (Number.isFinite(h) && h > 0) retryAfterS = h;
+      else { const b = await r.clone().json().catch(() => null) as any; const v = Number(b?.retryAfterSeconds ?? b?.RetryAfterSeconds); if (Number.isFinite(v) && v > 0) retryAfterS = v; }
+    }
+    return { status: r.status, retryAfterS };
+  });
+  return risposta!;
+}
+
+// ── Gestore: attivo per impostazione predefinita; AMAZON_GESTORE=off torna al comportamento precedente (pausa fissa) ──
+let _gestore: GestoreAmazon | null = null;
+export const gestoreAttivo = () => String(process.env.AMAZON_GESTORE ?? 'on').toLowerCase() !== 'off';
+export function gestore(): GestoreAmazon {
+  if (!_gestore) {
+    let perAccount: Record<string, number> | undefined;
+    try { perAccount = process.env.AMAZON_TPS_PER_ACCOUNT ? JSON.parse(process.env.AMAZON_TPS_PER_ACCOUNT) : undefined; } catch { perAccount = undefined; }
+    _gestore = new GestoreAmazon({
+      tpsPredefinito: Math.max(0.1, Number(process.env.AMAZON_TPS ?? 1) || 1),     // 1 TPS = limite iniziale documentato
+      tpsPerAccount: perAccount,                                                   // { "impronta": tps } se noto
+      tpsGlobale: Number(process.env.AMAZON_TPS_GLOBALE) > 0 ? Number(process.env.AMAZON_TPS_GLOBALE) : undefined,
+      maxInCorsoPerAccount: 1,
+    });
+  }
+  return _gestore;
+}
+export function metricheGestore() { return _gestore ? _gestore.metriche() : {}; }
+
+async function creatorsFetchDiretto(
+  url: string,
+  init: { method?: string; headers: Record<string, string>; body?: string },
+  op: string,
+  opts: { pacingMs?: number; signal?: AbortSignal } = {},
 ): Promise<Response> {
   if (opts.pacingMs && opts.pacingMs > 0) await new Promise(r => setTimeout(r, opts.pacingMs));
   const auth = init.headers['Authorization'] ?? '';
@@ -210,6 +259,7 @@ export async function creatorsFetch(
     method: init.method ?? 'POST',
     headers: { ...init.headers, 'Authorization': `Bearer ${token}` },
     body: init.body,
+    signal: opts.signal,
   });
 
   let res: Response;
