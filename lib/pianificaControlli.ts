@@ -52,7 +52,10 @@ export const frequenzaAdattivaAttiva = () => ['on', '1', 'true'].includes(String
 let colonnaPresente: boolean | null = null;
 export async function colonnaDisponibile(sql: any): Promise<boolean> {
   if (colonnaPresente !== null) return colonnaPresente;
-  const r = await sql`SELECT 1 FROM information_schema.columns WHERE table_name = 'published_posts' AND column_name = 'next_check_at'`.catch(() => []);
+  // si memorizza solo una risposta vera del database: se la verifica fallisce, per questo giro "assente" e si riprova al giro dopo
+  let r: any[];
+  try { r = await sql`SELECT 1 FROM information_schema.columns WHERE table_name = 'published_posts' AND column_name = 'next_check_at'`; }
+  catch { return false; }
   colonnaPresente = r.length > 0;
   if (!colonnaPresente) console.warn('[prezzi] frequenza adattiva richiesta ma colonna next_check_at assente: uso il ciclo attuale');
   return colonnaPresente;

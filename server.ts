@@ -10,6 +10,7 @@ import { startBotPoller } from './api/tg-bot/poller.js';
 import { startPrizeBotPoller } from './api/prize-bot/poller.js';
 import { cavalieriPostsHandler } from './api/public/cavalieri-posts.js';
 import { internalHeaders } from './lib/internalAuth.js';
+import { registraInterruttori } from './lib/interruttori.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -169,6 +170,7 @@ async function main() {
 
   app.listen(PORT, () => {
     console.log(`[server] avviato su http://localhost:${PORT}`);
+    registraInterruttori();
     initTgMonitor(PORT);
     startBotPoller().catch(e => console.error('[tg-bot] avvio fallito:', e.message));
     startPrizeBotPoller().catch(e => console.error('[prize-bot] avvio fallito:', e.message));
