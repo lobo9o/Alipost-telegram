@@ -10,9 +10,11 @@
 
 type Db = any;   // postgres.Sql o TransactionSql
 
-// Disattivazione controllata senza nuovo deploy: CANALI_PROTEZIONE=off → comportamento precedente (nessun filtro né rifiuto).
+// Attivazione controllata senza nuovo deploy: CANALI_PROTEZIONE=on (predefinito spento = comportamento precedente).
 // L'eliminazione dal cestino resta comunque definitiva.
-export const protezioneAttiva = () => String(process.env.CANALI_PROTEZIONE ?? 'on').toLowerCase() !== 'off';
+// REVISIONE 2: spenta per impostazione predefinita, attivazione separata e osservabile (CANALI_PROTEZIONE=on), prima delle
+// ottimizzazioni Amazon. Spenta = comportamento di produzione f81ca431 (nessun filtro né rifiuto).
+export const protezioneAttiva = () => ['on', '1', 'true', 'si', 'sì'].includes(String(process.env.CANALI_PROTEZIONE ?? '').trim().toLowerCase());
 
 export interface CanaleUfficiale { channelId: string; profileId: string; attivo: boolean }
 

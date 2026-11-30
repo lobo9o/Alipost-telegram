@@ -1,4 +1,4 @@
-// Interruttori delle funzioni sperimentali (P2.8, 30/11). Spenti per impostazione predefinita (eccetto CANALI_PROTEZIONE, attiva dal pacchetto 3): con nessuna variabile
+// Interruttori delle funzioni sperimentali (P2.8, 30/11). Tutti spenti per impostazione predefinita (anche CANALI_PROTEZIONE dalla revisione 2): con nessuna variabile
 // impostata il comportamento è quello di produzione. Questo modulo NON cambia la logica dei singoli moduli (che applicano già
 // le proprie dipendenze): ne dà una vista unica, segnala le combinazioni incompatibili e la registra all'avvio.
 // Nessuna modifica al .env di produzione: i valori si impostano solo con un'autorizzazione separata.
@@ -16,7 +16,7 @@ export function statoInterruttori(env: Record<string, string | undefined> = proc
     { nome: 'Cache token Amazon', variabile: 'AMAZON_TOKEN_CACHE', richiesto: acceso(env.AMAZON_TOKEN_CACHE), effettivo: env === process.env ? cacheTokenAttiva() : acceso(env.AMAZON_TOKEN_CACHE) && g, dipende: ['AMAZON_GESTORE'] },
     { nome: 'Raggruppamento ASIN (GetItems fino a 10)', variabile: 'AMAZON_RAGGRUPPA', richiesto: acceso(env.AMAZON_RAGGRUPPA), effettivo: acceso(env.AMAZON_RAGGRUPPA) && g, dipende: ['AMAZON_GESTORE'] },
     { nome: 'Frequenza adattiva dei controlli', variabile: 'PREZZI_FREQUENZA_ADATTIVA', richiesto: acceso(env.PREZZI_FREQUENZA_ADATTIVA), effettivo: env === process.env ? frequenzaAdattivaAttiva() : acceso(env.PREZZI_FREQUENZA_ADATTIVA), dipende: ['migrazione next_check_at'], nota: 'senza la colonna next_check_at resta il ciclo attuale' },
-    { nome: 'Protezione canali (canali non configurati esclusi da lavori e controlli)', variabile: 'CANALI_PROTEZIONE', richiesto: String(env.CANALI_PROTEZIONE ?? 'on').toLowerCase() !== 'off', effettivo: String(env.CANALI_PROTEZIONE ?? 'on').toLowerCase() !== 'off', dipende: [], nota: 'ATTIVA per impostazione predefinita (fix/canali-rimossi); CANALI_PROTEZIONE=off = comportamento di produzione' },
+    { nome: 'Protezione canali (canali non configurati esclusi da lavori e controlli)', variabile: 'CANALI_PROTEZIONE', richiesto: acceso(env.CANALI_PROTEZIONE), effettivo: acceso(env.CANALI_PROTEZIONE), dipende: [], nota: 'spenta per impostazione predefinita: attivazione separata (CANALI_PROTEZIONE=on), prima delle ottimizzazioni Amazon' },
     { nome: 'Nuovo controllo coupon (pacchetto 4)', variabile: 'PREZZI_CONTROLLO_COUPON', richiesto: acceso(env.PREZZI_CONTROLLO_COUPON), effettivo: acceso(env.PREZZI_CONTROLLO_COUPON), dipende: ['migrazione coupon_info'], nota: 'predisposto: attivo solo dove il pacchetto 4 lo legge' },
     { nome: 'Controllo individuale multiprodotto (pacchetto 4)', variabile: 'PREZZI_MULTI_INDIVIDUALE', richiesto: acceso(env.PREZZI_MULTI_INDIVIDUALE), effettivo: acceso(env.PREZZI_MULTI_INDIVIDUALE), dipende: [], nota: 'predisposto: attivo solo dove il pacchetto 4 lo legge' },
   ];
