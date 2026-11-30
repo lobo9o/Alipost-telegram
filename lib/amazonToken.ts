@@ -332,3 +332,7 @@ const timer = setInterval(() => {
   if (today !== lastDay) { lastDay = today; resetCreatorsStats(); }
 }, 60 * 60_000);
 timer.unref?.();
+
+/** Solo per test e simulazioni: gestore con orologio virtuale, azzeramento della cache. */
+export function _impostaGestore(g: GestoreAmazon | null) { _gestore = g; }
+export function _azzeraCacheToken() { cache.clear(); tokenOwner.clear(); scadenzaToken.clear(); inflight.clear(); stats.clear(); }
