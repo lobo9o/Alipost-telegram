@@ -30,7 +30,8 @@ export interface OpzioniGestore {
   timeoutMs?: number;                            // per singola chiamata
   tentativi429?: Partial<Record<Priorita, number>>;   // nuovi tentativi dopo un 429
   tentativiErrore?: Partial<Record<Priorita, number>>;// nuovi tentativi dopo 5xx/timeout
-  invecchiamentoMs?: number;                     // ogni quanto un'attesa sale di un livello
+  invecchiamentoMs?: number;                     // attesa oltre la quale una richiesta meno importante è "affamata"
+  quotaAffamati?: number;                        // al massimo 1 slot ogni N a una richiesta affamata (predefinito 5)
   orologio?: Orologio;
   casuale?: () => number;
 }
@@ -48,14 +49,14 @@ interface Lavoro {
 }
 interface StatoAccount {
   code: Record<Priorita, Lavoro[]>; inCorso: number; prossimoSlot: number; pausaFondoFino: number; pausaTuttiFino: number;
-  consecutivi429: number; timer?: unknown;
+  consecutivi429: number; timer?: unknown; slotDaUltimoAffamato: number;
 }
 type Metriche = { inviate: number; ok: number; r429: number; errori: number; scartate: number; scadute: number; attese: number[] };
 
 interface Config {
   tpsPredefinito: number; tpsPerAccount?: Record<string, number>; tpsGlobale?: number; maxInCorsoPerAccount: number;
   limiteCoda: Record<Priorita, number>; attesaMaxMs: Record<Priorita, number>; timeoutMs: number;
-  tentativi429: Record<Priorita, number>; tentativiErrore: Record<Priorita, number>; invecchiamentoMs: number;
+  tentativi429: Record<Priorita, number>; tentativiErrore: Record<Priorita, number>; invecchiamentoMs: number; quotaAffamati: number;
   orologio: Orologio; casuale: () => number;
 }
 
@@ -71,7 +72,7 @@ export class GestoreAmazon {
       limiteCoda: { ...PREDEF.limiteCoda, ...opz.limiteCoda }, attesaMaxMs: { ...PREDEF.attesaMaxMs, ...opz.attesaMaxMs },
       timeoutMs: opz.timeoutMs ?? 15_000,
       tentativi429: { ...PREDEF.tentativi429, ...opz.tentativi429 }, tentativiErrore: { ...PREDEF.tentativiErrore, ...opz.tentativiErrore },
-      invecchiamentoMs: opz.invecchiamentoMs ?? 60_000, orologio: opz.orologio ?? orologioReale, casuale: opz.casuale ?? Math.random,
+      invecchiamentoMs: opz.invecchiamentoMs ?? 90_000, quotaAffamati: opz.quotaAffamati ?? 5, orologio: opz.orologio ?? orologioReale, casuale: opz.casuale ?? Math.random,
     } as Config;
   }
 
@@ -112,7 +113,7 @@ export class GestoreAmazon {
 
   private stato(account: string): StatoAccount {
     let st = this.account.get(account);
-    if (!st) { st = { code: { monitor: [], manuale: [], prezzi: [], fondo: [] }, inCorso: 0, prossimoSlot: 0, pausaFondoFino: 0, pausaTuttiFino: 0, consecutivi429: 0 }; this.account.set(account, st); }
+    if (!st) { st = { code: { monitor: [], manuale: [], prezzi: [], fondo: [] }, inCorso: 0, prossimoSlot: 0, pausaFondoFino: 0, pausaTuttiFino: 0, consecutivi429: 0, slotDaUltimoAffamato: 0 }; this.account.set(account, st); }
     return st;
   }
   private m(account: string, p: Priorita): Metriche {
@@ -122,16 +123,19 @@ export class GestoreAmazon {
   }
   private intervallo(account: string) { return 1000 / (this.o.tpsPerAccount?.[account] ?? this.o.tpsPredefinito); }
 
-  // Sceglie il prossimo lavoro: priorità effettiva = priorità − livelli guadagnati attendendo (invecchiamento)
+  // Sceglie il prossimo lavoro: sempre la priorità più alta disponibile; ma se una richiesta meno importante aspetta da più di
+  // invecchiamentoMs ("affamata") riceve uno slot ogni quotaAffamati, così nessuna attesa è infinita e il Monitor mantiene
+  // comunque almeno (quota−1)/quota delle chiamate anche sotto sovraccarico.
   private scegli(st: StatoAccount, ora: number): Lavoro | null {
-    let migliore: Lavoro | null = null, punteggio = Infinity;
-    PRIORITA.forEach((p, livello) => {
-      const testa = st.code[p][0];
-      if (!testa) return;
-      if ((p === 'prezzi' || p === 'fondo') && ora < st.pausaFondoFino) return;    // dopo un 429 il fondo aspetta di più
-      const eff = livello - Math.floor((ora - testa.entrata) / this.o.invecchiamentoMs);
-      if (eff < punteggio || (eff === punteggio && migliore && testa.entrata < migliore.entrata)) { punteggio = eff; migliore = testa; }
-    });
+    const disponibili = PRIORITA.filter(p => st.code[p].length && !((p === 'prezzi' || p === 'fondo') && ora < st.pausaFondoFino));
+    if (!disponibili.length) return null;
+    const migliore = st.code[disponibili[0]][0];
+    if (st.slotDaUltimoAffamato >= this.o.quotaAffamati - 1) {
+      const affamati = disponibili.slice(1).map(p => st.code[p][0]).filter(l => ora - l.entrata >= this.o.invecchiamentoMs)
+        .sort((x, y) => x.entrata - y.entrata);
+      if (affamati.length) { st.slotDaUltimoAffamato = 0; return affamati[0]; }
+    }
+    st.slotDaUltimoAffamato++;
     return migliore;
   }
 
