@@ -210,7 +210,11 @@ export async function creatorsFetch(
   const auth = init.headers['Authorization'] ?? '';
   const passed = auth.startsWith('Bearer ') ? auth.slice(7) : '';
   const ownerKey = tokenOwner.get(passed);
-  const account = (ownerKey ? cache.get(ownerKey)?.fp : undefined) ?? 'sconosc';
+  // Gruppo di quota: per negozio (partner tag della richiesta), così più credenziali dello stesso negozio non ricevono quote
+  // indipendenti per errore; AMAZON_QUOTA_GRUPPI può unire tag o impronte diversi dello stesso account.
+  let tagRichiesta = '';
+  try { tagRichiesta = String(JSON.parse(init.body ?? '{}')?.partnerTag ?? ''); } catch { tagRichiesta = ''; }
+  const account = tagRichiesta ? `tag:${tagRichiesta}` : ((ownerKey ? cache.get(ownerKey)?.fp : undefined) ?? 'sconosc');
   let risposta: Response | null = null;
   let ultimoTentativo = 0;
   await gestore().esegui(account, priorita, async signal => {
@@ -253,7 +257,8 @@ export function gestore(): GestoreAmazon {
     const perAccount = jsonEnv(process.env.AMAZON_TPS_PER_ACCOUNT) as Record<string, number> | undefined;
     const gruppi = (jsonEnv(process.env.AMAZON_QUOTA_GRUPPI) ?? {}) as Record<string, string>;   // { "impronta": "gruppo" }
     const g = new GestoreAmazon({
-      tpdPredefinito: Number(process.env.AMAZON_TPD) > 0 ? Number(process.env.AMAZON_TPD) : undefined,   // es. 8640 (iniziale documentato)
+      // TPD: 8.640 (limite iniziale documentato) per gruppo, salvo AMAZON_TPD; AMAZON_TPD=0 lo disattiva esplicitamente
+      tpdPredefinito: process.env.AMAZON_TPD === '0' ? undefined : (Number(process.env.AMAZON_TPD) > 0 ? Number(process.env.AMAZON_TPD) : 8640),
       tpdPerAccount: jsonEnv(process.env.AMAZON_TPD_PER_ACCOUNT),
       gruppoQuota: a => gruppi[a] ?? a,   // predefinito: un gruppo per credenziale (oggi una per negozio); AMAZON_QUOTA_GRUPPI per unirle
       tpsPredefinito: Math.max(0.1, Number(process.env.AMAZON_TPS ?? 1) || 1),     // 1 TPS = limite iniziale documentato
@@ -269,14 +274,48 @@ export function gestore(): GestoreAmazon {
 
 // ── Conteggio giornaliero (TPD) su file: sopravvive ai riavvii del bot e del Raspberry (perdita massima: l'ultimo minuto) ──
 const fileQuote = () => process.env.AMAZON_QUOTE_FILE || path.join(process.cwd(), '.dati', 'amazon-quote.json');
+const OGNI_MS = 15_000;   // salvataggio ogni 15 s: dopo un arresto improvviso mancano al massimo 15 s di invii (coperti dal margine)
+export const statoQuote = { salvataggiFalliti: 0, ultimoErrore: 0, caricamento: 'non-caricato' as 'non-caricato' | 'ok' | 'copia' | 'assente' | 'danneggiato' };
 export function salvaQuote(g: GestoreAmazon | null = _gestore) {
   if (!g) return;
-  try { const p = fileQuote(); fs.mkdirSync(path.dirname(p), { recursive: true }); const tmp = `${p}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ salvato: Date.now(), quote: g.istantaneaQuote() }), { mode: 0o600 }); fs.renameSync(tmp, p); } catch (e: any) { console.warn('[amazon] salvataggio quote non riuscito:', e?.message); }
+  try {
+    const p = fileQuote(); fs.mkdirSync(path.dirname(p), { recursive: true }); const tmp = `${p}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ salvato: Date.now(), tps: Math.max(0.1, Number(process.env.AMAZON_TPS ?? 1) || 1), quote: g.istantaneaQuote() }), { mode: 0o600 });
+    try { fs.copyFileSync(p, `${p}.bak`); } catch { /* primo salvataggio */ }
+    fs.renameSync(tmp, p);
+  } catch (e: any) {
+    statoQuote.salvataggiFalliti++;
+    if (Date.now() - statoQuote.ultimoErrore > 10 * 60_000) { statoQuote.ultimoErrore = Date.now(); console.error(`[amazon] conteggio giornaliero NON salvato (${e?.message}): continua in memoria; dopo un riavvio si userà la modalità prudente`); }
+  }
+}
+function leggiQuote(p: string): { salvato: number; tps: number; quote: any } | 'assente' | 'danneggiato' {
+  let t: string; try { t = fs.readFileSync(p, 'utf8'); } catch { return 'assente'; }
+  try { const d = JSON.parse(t); if (d && typeof d.quote === 'object' && Number.isFinite(d.salvato)) return d; } catch {}
+  return 'danneggiato';
 }
 function caricaQuote(g: GestoreAmazon) {
-  try { const d = JSON.parse(fs.readFileSync(fileQuote(), 'utf8')); if (d?.quote) g.ripristinaQuote(d.quote); } catch { /* nessun file: si parte da zero */ }
-  const t = setInterval(() => salvaQuote(g), 60_000); (t as any).unref?.();
+  const p = fileQuote();
+  let d = leggiQuote(p); statoQuote.caricamento = 'ok';
+  if (typeof d !== 'object') {
+    const b = leggiQuote(`${p}.bak`);
+    if (typeof b === 'object') { statoQuote.caricamento = 'copia'; console.warn(`[amazon] file delle quote ${d}: uso la copia precedente`); d = b; }
+    else if (d === 'assente' && b !== 'assente') d = 'danneggiato';   // copia presente ma illeggibile: non si riparte da zero
+  }
+  if (typeof d === 'object') {
+    g.ripristinaQuote(d.quote);
+    // margine per gli invii fatti dopo l'ultimo salvataggio e mai scritti (arresto improvviso): al massimo OGNI_MS al ritmo massimo
+    const nonSalvatiS = Math.min(OGNI_MS, Math.max(0, Date.now() - d.salvato)) / 1000;
+    for (const gruppo of Object.keys(d.quote)) g.aggiungiUsati(gruppo, nonSalvatiS * (d.tps || 1));
+  } else if (d === 'assente' && statoQuote.caricamento === 'ok') {
+    statoQuote.caricamento = 'assente';
+    console.warn('[amazon] nessun conteggio giornaliero salvato: si parte da zero (prima attivazione del gestore o file rimosso)');
+  } else {
+    // file e copia illeggibili: la quota NON si azzera in silenzio → modalità prudente: metà del TPD considerata già usata per 24 h
+    statoQuote.caricamento = 'danneggiato';
+    console.error('[amazon] conteggio giornaliero illeggibile (file e copia): modalità prudente, metà della quota giornaliera considerata già usata');
+    (g as any).o.usoIniziale = (a: string) => ((g as any).o.tpdPerAccount?.[a] ?? (g as any).o.tpdPredefinito ?? 0) / 2;
+  }
+  const t = setInterval(() => salvaQuote(g), OGNI_MS); (t as any).unref?.();
   process.once('exit', () => salvaQuote(g));
 }
 export function metricheGestore() { return _gestore ? _gestore.metriche() : {}; }
