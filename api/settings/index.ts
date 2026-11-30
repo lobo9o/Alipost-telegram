@@ -31,6 +31,20 @@ function stripSharedCreds(data: Record<string, any>): Record<string, any> {
   return copy;
 }
 
+/** Soglia solo informativa (log). Nessuna azione automatica sui dati. */
+const SOGLIA_AVVISO = 10_000;
+/** Limite di una singola scrittura: oltre, il salvataggio è rifiutato (413) e i dati esistenti restano intatti. */
+const LIMITE_SCRITTURA = 200_000;
+/** Impostazioni lette dal database: oggetto, stringa JSON (righe legacy) o valore non valido. */
+export function leggiImpostazioni(raw: unknown): { ok: true; data: Record<string, any> } | { ok: false } {
+  if (raw == null) return { ok: true, data: {} };
+  if (typeof raw === 'string') {
+    try { const v = JSON.parse(raw); return v && typeof v === 'object' && !Array.isArray(v) ? { ok: true, data: v } : { ok: false }; }
+    catch { return { ok: false }; }
+  }
+  return typeof raw === 'object' && !Array.isArray(raw) ? { ok: true, data: raw as Record<string, any> } : { ok: false };
+}
+
 export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) => {
   if (!allowMethods(['GET', 'POST'], req, res)) return;
   const userId = requireUserId(req, res);
@@ -40,17 +54,21 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   const primaryId   = isSecondary ? userId.split(':')[0] : null;
 
   if (req.method === 'GET') {
-    const rows = await sql`SELECT data FROM settings WHERE user_id = ${userId}`;
+    // Una lettura non modifica MAI le impostazioni (prima: oltre 10.000 caratteri venivano azzerate).
+    const rows = await sql`SELECT data, updated_at FROM settings WHERE user_id = ${userId}`;
     const raw  = rows[0]?.data ?? {};
-    const data = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, any>;
-    const size = JSON.stringify(data).length;
-    console.log('[settings] GET userId:', userId, 'rows:', rows.length, 'size:', size);
-    if (size > 10_000) {
-      console.warn('[settings] data troppo grande — reset a {} (campi admin conservati)');
-      await sql`UPDATE settings SET data = ${keepAdminFieldsSql()}, updated_at = now() WHERE user_id = ${userId}`;
-      res.json({ _publishedCount: 0 });
+    const letto = leggiImpostazioni(raw);
+    if (!letto.ok) {
+      // JSON non valido: errore esplicito, nessuna scrittura. Rispondere con valori vuoti farebbe
+      // salvare alla Mini App una configurazione predefinita sopra quella esistente.
+      console.error('[settings] GET userId:', userId, '— impostazioni non leggibili (JSON non valido), nessuna modifica');
+      res.status(503).json({ error: 'Impostazioni temporaneamente non leggibili: riprova più tardi. Nessun dato è stato modificato.' });
       return;
     }
+    const data = letto.data;
+    const size = JSON.stringify(data).length;
+    console.log('[settings] GET userId:', userId, 'rows:', rows.length, 'size:', size);
+    if (size > SOGLIA_AVVISO) console.warn(`[settings] impostazioni grandi (${size} caratteri) per ${userId}: nessuna modifica`);
 
     // Per i profili secondari, inietta le credenziali del profilo primario
     let merged: Record<string, any> = data;
@@ -99,12 +117,26 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       ...merged,
       _publishedCount: countRow?.cnt ?? 0,
       _primaryChannels: primaryChannels,
+      // versione della riga letta: un client che la rimanda nel salvataggio viene fermato se nel frattempo è cambiata
+      _aggiornatoIl: rows[0]?.updated_at ? new Date(rows[0].updated_at).toISOString() : null,
     });
     return;
   }
 
   // POST — salva settings
-  const data = req.body as Record<string, any>;
+  const body = req.body as Record<string, any>;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) { res.status(400).json({ error: 'Impostazioni non valide' }); return; }
+  const dimensione = JSON.stringify(body).length;
+  if (dimensione > LIMITE_SCRITTURA) {
+    // rifiutato senza toccare nulla: la configurazione salvata resta quella di prima
+    console.warn(`[settings] SAVE userId: ${userId} — rifiutato: ${dimensione} caratteri (limite ${LIMITE_SCRITTURA})`);
+    res.status(413).json({ error: `Impostazioni troppo grandi (${dimensione} caratteri, limite ${LIMITE_SCRITTURA}). Nessun dato è stato modificato.` });
+    return;
+  }
+  // Controllo di versione facoltativo: se il client rimanda _aggiornatoIl e la riga è cambiata dopo, il salvataggio è rifiutato (409)
+  const versione = typeof body._aggiornatoIl === 'string' ? body._aggiornatoIl : null;
+  // I campi calcolati dal server (prefisso "_") non vengono mai salvati
+  const data = Object.fromEntries(Object.entries(body).filter(([k]) => !k.startsWith('_'))) as Record<string, any>;
   const channels = Array.isArray(data?.channels) ? data.channels.filter((c: string) => typeof c === 'string' && c.trim()) : [];
   // Per i profili secondari, rimuovi le credenziali condivise (vengono sempre dal primario)
   const withChannels = isSecondary ? stripSharedCreds({ ...data, channels }) : { ...data, channels };
@@ -115,10 +147,17 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     console.warn('[settings] SAVE userId:', userId, '— campo "blocked" ignorato (solo admin)');
   }
   console.log('[settings] SAVE userId:', userId, 'channels:', channels, 'secondary:', isSecondary);
-  await sql`
+  const scritte = await sql`
     INSERT INTO settings (user_id, data, updated_at) VALUES (${userId}, ${sql.json(toSave)}, now())
     ON CONFLICT (user_id) DO UPDATE
       SET data = EXCLUDED.data || ${keepAdminFieldsSql()}, updated_at = now()
+      ${versione ? sql`WHERE settings.updated_at IS NULL OR date_trunc('milliseconds', settings.updated_at) <= ${versione}::timestamptz` : sql``}
+    RETURNING updated_at
   `;
-  res.json({ ok: true });
+  if (!scritte.length) {
+    console.warn('[settings] SAVE userId:', userId, '— rifiutato: impostazioni modificate nel frattempo (versione', versione, ')');
+    res.status(409).json({ error: 'Le impostazioni sono state modificate da un altro dispositivo o dall\'amministratore. Ricarica la pagina. Nessun dato è stato modificato.' });
+    return;
+  }
+  res.json({ ok: true, _aggiornatoIl: new Date(scritte[0].updated_at).toISOString() });
 });

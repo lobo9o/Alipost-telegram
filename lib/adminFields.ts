@@ -9,11 +9,15 @@
 import sql from './db.js';
 
 export const ADMIN_ONLY_FIELDS = ['blocked'] as const;
+/** Campi gestiti da schermate o endpoint dedicati (es. Controllo prezzi): il salvataggio generale delle impostazioni
+ *  non li scrive mai e li conserva dal database, così un client che non li conosce non può cancellarli. */
+export const DEDICATED_FIELDS = ['controlloPrezzi'] as const;
+const CONSERVATI = [...ADMIN_ONLY_FIELDS, ...DEDICATED_FIELDS];
 
 /** Copia dei dati inviati dall'utente senza i campi amministrativi. */
 export function stripAdminOnlyFields<T extends Record<string, any>>(data: T): T {
   const copy: Record<string, any> = { ...data };
-  for (const k of ADMIN_ONLY_FIELDS) delete copy[k];
+  for (const k of CONSERVATI) delete copy[k];
   return copy as T;
 }
 
@@ -25,15 +29,16 @@ export function stripAdminOnlyFields<T extends Record<string, any>>(data: T): T 
  * Gestisce anche righe legacy salvate come stringa JSON.
  */
 export function keepAdminFieldsSql() {
-  return sql`(
+  // per ogni campo conservato: il valore attuale della riga (oggetto o JSON legacy in stringa), se presente
+  const pezzi = CONSERVATI.map(c => sql`
     CASE
-      WHEN jsonb_typeof(settings.data) = 'object' AND settings.data ? 'blocked'
-        THEN jsonb_build_object('blocked', settings.data -> 'blocked')
+      WHEN jsonb_typeof(settings.data) = 'object' AND settings.data ? ${c}
+        THEN jsonb_build_object(${c}::text, settings.data -> ${c})
       WHEN jsonb_typeof(settings.data) = 'string'
            AND left(settings.data #>> '{}', 1) = '{'
-           AND (settings.data #>> '{}')::jsonb ? 'blocked'
-        THEN jsonb_build_object('blocked', (settings.data #>> '{}')::jsonb -> 'blocked')
+           AND (settings.data #>> '{}')::jsonb ? ${c}
+        THEN jsonb_build_object(${c}::text, (settings.data #>> '{}')::jsonb -> ${c})
       ELSE '{}'::jsonb
-    END
-  )`;
+    END`);
+  return pezzi.reduce((acc, p) => sql`${acc} || ${p}`, sql`'{}'::jsonb`);
 }
