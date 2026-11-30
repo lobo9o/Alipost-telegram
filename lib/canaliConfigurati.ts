@@ -124,10 +124,23 @@ export function nuovaGenerazione(root: string, ch: string | '*') {
   generazioni.set(k, (generazioni.get(k) ?? 0) + 1);
 }
 /** "radice|canale|generazione" per le richieste interne (es. Monitor → /api/autopost). */
-export const firmaGenerazione = (userId: string, ch: string | null | undefined) => { const r = radiceDi(userId), c = ch ?? canaleDi(userId); return `${r}|${c ?? ''}|${generazione(r, c)}`; };
+export const firmaGenerazione = (userId: string, ch: string | null | undefined, inizio = Date.now()) => { const r = radiceDi(userId), c = ch ?? canaleDi(userId); return `${r}|${c ?? ''}|${generazione(r, c)}|${inizio}`; };
 export function generazioneValida(firma: string | undefined | null): boolean {
   if (!firma) return true;                       // richieste senza firma (Mini App): nessun vincolo
   const [r, c, g] = String(firma).split('|'); return generazione(r, c || null) === Number(g);
+}
+/**
+ * Come generazioneValida, ma anche dopo un riavvio (le generazioni in memoria ripartono da zero, la mappa ha 1.000 voci):
+ * confronta l'istante di inizio del lavoro con lo storico persistente delle eliminazioni del canale nel profilo principale.
+ */
+export async function lavoroAncoraValido(db: Db, firma: string | undefined | null): Promise<boolean> {
+  if (!firma) return true;
+  if (!generazioneValida(firma)) return false;
+  const [r, c, , t] = String(firma).split('|'); const inizio = Number(t);
+  if (!c || !Number.isFinite(inizio)) return true;
+  const [row] = await db`SELECT data FROM settings WHERE user_id = ${r}`;
+  const d = leggi(row?.data); const ultima = Date.parse(String((d.canaliEliminatiStorico ?? {})[c] ?? (d.canaliEliminati ?? {})[c] ?? ''));
+  return !(Number.isFinite(ultima) && ultima >= inizio);
 }
 
 export function _statoInvii() { return { inCorso: inviiInCorso.size, inEliminazione: inEliminazione.size, attese: attese.length }; }
@@ -225,11 +238,14 @@ export async function eliminaCanale(db: Db, profileId: string, channelId: string
     // ancora configurato altrove (stesso canale in un altro profilo dello stesso utente)? → dati condivisi, ci si ferma qui
     if (await canaleConfigurato(tx, root, channelId)) return { trovato: true, condiviso: true, profiloEliminato, righe };
     // (solo se il canale era davvero configurato e non lo è più altrove) segno persistente dell'eliminazione nel profilo principale (campo amministrativo: un salvataggio dell'utente non lo toglie)
-    if (eraConfigurato) await tx`UPDATE settings SET data = jsonb_set(
-        CASE WHEN jsonb_typeof(data) = 'object' THEN data ELSE '{}'::jsonb END,
+    // riga in formato oggetto o stringa JSON (legacy): normalizzata, mai sostituita da un oggetto vuoto
+    if (eraConfigurato) await tx`UPDATE settings SET data = jsonb_set(jsonb_set(
+        CASE WHEN jsonb_typeof(data) = 'object' THEN data WHEN jsonb_typeof(data) = 'string' AND left(data #>> '{}', 1) = '{' THEN (data #>> '{}')::jsonb ELSE '{}'::jsonb END,
         '{canaliEliminati}',
-        COALESCE(CASE WHEN jsonb_typeof(data) = 'object' THEN data -> 'canaliEliminati' END, '{}'::jsonb) || jsonb_build_object(${channelId}::text, now()::text),
-        true), updated_at = NOW()
+        COALESCE((CASE WHEN jsonb_typeof(data) = 'object' THEN data WHEN jsonb_typeof(data) = 'string' AND left(data #>> '{}', 1) = '{' THEN (data #>> '{}')::jsonb ELSE '{}'::jsonb END) -> 'canaliEliminati', '{}'::jsonb) || jsonb_build_object(${channelId}::text, now()::text), true),
+        '{canaliEliminatiStorico}',
+        COALESCE((CASE WHEN jsonb_typeof(data) = 'object' THEN data WHEN jsonb_typeof(data) = 'string' AND left(data #>> '{}', 1) = '{' THEN (data #>> '{}')::jsonb ELSE '{}'::jsonb END) -> 'canaliEliminatiStorico', '{}'::jsonb) || jsonb_build_object(${channelId}::text, now()::text), true),
+        updated_at = NOW()
       WHERE user_id = ${root}`;
 
     const del = async (nome: string, q: Promise<any[]>) => { righe[nome] = (righe[nome] ?? 0) + (await q).length; };
@@ -260,7 +276,7 @@ export async function eliminaCanale(db: Db, profileId: string, channelId: string
 
 /** Admin: consente di nuovo un canale eliminato (toglie il segno); il canale riparte senza dati vecchi. */
 export async function riammettiCanale(db: Db, root: string, channelId: string): Promise<boolean> {
-  const r = await db`UPDATE settings SET data = data #- ${['canaliEliminati', channelId]}::text[], updated_at = NOW()
-    WHERE user_id = ${root} AND jsonb_typeof(data) = 'object' AND (data -> 'canaliEliminati') ? ${channelId} RETURNING 1`;
+  const r = await db`UPDATE settings SET data = (CASE WHEN jsonb_typeof(data) = 'object' THEN data WHEN jsonb_typeof(data) = 'string' AND left(data #>> '{}', 1) = '{' THEN (data #>> '{}')::jsonb ELSE '{}'::jsonb END) #- ${['canaliEliminati', channelId]}::text[], updated_at = NOW()
+    WHERE user_id = ${root} AND ((CASE WHEN jsonb_typeof(data) = 'object' THEN data WHEN jsonb_typeof(data) = 'string' AND left(data #>> '{}', 1) = '{' THEN (data #>> '{}')::jsonb ELSE '{}'::jsonb END) -> 'canaliEliminati') ? ${channelId} RETURNING 1`;
   return r.length > 0;
 }

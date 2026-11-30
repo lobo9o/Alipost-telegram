@@ -1144,7 +1144,11 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
   if (esitoCoda === 'rifiutata') { console.log(`[tg-monitor] ${profileId} — canale eliminato durante l'elaborazione: bozza non creata`); return; }
   if (esitoCoda === 'fallita') {
     // errore di rete o 5xx ripetuti: la bozza pronta (nessuna nuova chiamata Amazon) è conservata su file e ritentata
-    Sospesi.salva({ chiave: `b:${queueId}`, tipo: 'bozza', prossimo: Date.now() + 2 * 60_000, tentativi: 1, dati: { profileId, corpo: queueBody, firma: firmaCanale, autoPublish } });
+    const voce = { chiave: `b:${queueId}`, tipo: 'bozza' as const, prossimo: Date.now() + 2 * 60_000, tentativi: 1, dati: { profileId, corpo: queueBody, firma: firmaCanale, autoPublish } };
+    if (!Sospesi.salva(voce)) {
+      // disco non scrivibile: il lavoro non è perso né considerato completato → nuovo tentativo in memoria fra 2 min
+      setTimeout(() => { inviaBozza(profileId, queueBody, firmaCanale, headers).then(e => console.log(`[tg-monitor] bozza ${queueId} (solo in memoria): ${e}`)); }, 2 * 60_000);
+    }
     console.warn(`[tg-monitor] ${profileId} — bozza non inserita, conservata per un nuovo tentativo`);
     return;
   }

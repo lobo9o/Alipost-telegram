@@ -2,7 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
 import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
 import { withErrorHandler, allowMethods, requireUserId, isInternalRequest } from '../_utils.js';
-import { conCanaleConfigurato, generazioneValida } from '../../lib/canaliConfigurati.js';
+import { conCanaleConfigurato, generazioneValida, lavoroAncoraValido } from '../../lib/canaliConfigurati.js';
 import { checkAndMarkHistoricalLow } from '../_historicalLow.js';
 import { checkPostPrice } from '../_priceCheck.js';
 import { conPriorita } from '../../lib/amazonContesto.js';
@@ -90,7 +90,14 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   // Viene strippato solo dalla risposta GET per non appesantire il polling
   await checkAndMarkHistoricalLow(userId, postsForDb);
   // Lavoro partito prima di un'eliminazione (anche se il canale è stato riaggiunto): bozza rifiutata
-  if (!generazioneValida(req.headers['x-generazione-canale'] as string | undefined)) { res.status(409).json({ error: 'Canale eliminato durante l\'elaborazione' }); return; }
+  if (!(await lavoroAncoraValido(sql, req.headers['x-generazione-canale'] as string | undefined))) { res.status(409).json({ error: 'Canale eliminato durante l\'elaborazione' }); return; }
+  // stessa bozza già pubblicata (e quindi tolta dalla coda) prima di un nuovo tentativo con lo stesso id: non si ripubblica
+  const idPost = (Array.isArray(posts) ? posts : []).map((p: any) => String(p?.id ?? '')).filter(Boolean);
+  if (idPost.length) {
+    const radice = userId.split(':')[0];
+    const [giaPub] = await sql`SELECT id FROM published_posts WHERE id = ANY(${idPost}) AND (user_id = ${radice} OR user_id LIKE ${radice + ':%'}) LIMIT 1`;
+    if (giaPub) { res.status(200).json({ id, giaPubblicata: true }); return; }
+  }
   // Solo se il canale di destinazione è ancora configurato (stesso lock dell'eliminazione dal pannello)
   const inserite = await conCanaleConfigurato(sql, userId, destChannel ?? null, tx => tx`
     INSERT INTO autopost_queue (id, user_id, posts, status, scheduled, silenzioso, immediate, dest_channel)

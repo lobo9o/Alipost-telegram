@@ -9,7 +9,7 @@
 import sql from './db.js';
 
 // canaliEliminati: canali eliminati dal cestino del pannello (un salvataggio dell'utente non può toglierlo né ricrearli)
-export const ADMIN_ONLY_FIELDS = ['blocked', 'canaliEliminati'] as const;
+export const ADMIN_ONLY_FIELDS = ['blocked', 'canaliEliminati', 'canaliEliminatiStorico'] as const;
 /** Campi gestiti da schermate o endpoint dedicati (es. Controllo prezzi): il salvataggio generale delle impostazioni
  *  non li scrive mai e li conserva dal database, così un client che non li conosce non può cancellarli. */
 export const DEDICATED_FIELDS = ['controlloPrezzi'] as const;

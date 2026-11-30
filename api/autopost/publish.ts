@@ -1,5 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { conCanaleConfigurato, filtroPostConfigurati, statoProfilo, iniziaInvio } from '../../lib/canaliConfigurati.js';
+import { conCanaleConfigurato, filtroPostConfigurati, statoProfilo, iniziaInvio, lavoroAncoraValido, firmaGenerazione } from '../../lib/canaliConfigurati.js';
+import * as Sospesi from '../../lib/monitorSospesi.js';
 import sql from '../../lib/db.js';
 import { redactSecrets } from '../../lib/redact.js';
 import { withErrorHandler, isAuthorizedJob } from '../_utils.js';
@@ -1150,12 +1151,40 @@ export async function ordineRicercaAutomatica(pattern: string, userId: string, u
   return n < quota[ultima] ? [ultima, altra] : [altra, ultima];
 }
 
+// Registrazioni di messaggi già pubblicati rimaste in sospeso (database non disponibile dopo l'invio): ritentate qui,
+// solo se il canale è ancora configurato; ON CONFLICT: mai un doppione. Scadenza 3 h (registrata come perdita nel log).
+async function riprendiRegistrazioni() {
+  for (const v of Sospesi.elenca().filter(x => x.tipo === 'registrazione' && x.prossimo <= Date.now())) {
+    const r = v.dati.riga;
+    // canale eliminato (anche se poi riaggiunto) dopo la pubblicazione: la registrazione non viene ripresa
+    const valido = await lavoroAncoraValido(sql, firmaGenerazione(v.dati.userId, v.dati.destCh, Date.parse(r.published_at))).catch(() => null);
+    // validità non verificabile (database): nessuna azione, si riprova più tardi (mai "fail-open")
+    if (valido === null) { Sospesi.salva({ ...v, prossimo: Date.now() + 5 * 60_000 }); continue; }
+    if (!valido) {
+      Sospesi.rimuovi(v.chiave); console.log(`[autopost] registrazione sospesa ${v.chiave}: canale eliminato dopo la pubblicazione, scartata`); continue;
+    }
+    const fatto = await conCanaleConfigurato(sql, v.dati.userId, v.dati.destCh, tx => tx`
+      INSERT INTO published_posts (id, user_id, emoji, title, image, original_price, discounted_price, discount_percent, platform, source_url,
+        product_id, custom_text, layout_id, is_historical_low, is_multi, multi_items, chat_id, message_id, published_at, dest_channel, reply_markup)
+      VALUES (${r.id}, ${r.user_id}, ${r.emoji}, ${r.title}, ${r.image}, ${r.original_price}, ${r.discounted_price}, ${r.discount_percent}, ${r.platform},
+        ${r.source_url}, ${r.product_id}, ${r.custom_text}, ${r.layout_id}, ${r.is_historical_low}, ${r.is_multi},
+        ${r.multi_items ? tx.json(JSON.parse(r.multi_items)) : null}, ${r.chat_id}, ${r.message_id}, ${r.published_at}, ${r.dest_channel},
+        ${r.reply_markup ? tx.json(JSON.parse(r.reply_markup)) : null})
+      ON CONFLICT (id) DO NOTHING`).catch(() => undefined);
+    if (fatto === undefined) { Sospesi.salva({ ...v, tentativi: v.tentativi + 1, prossimo: Date.now() + 5 * 60_000 }); continue; }
+    Sospesi.rimuovi(v.chiave);
+    console.log(`[autopost] registrazione sospesa ${v.chiave}: ${fatto === null ? 'canale non più configurato, scartata' : 'completata'}`);
+  }
+}
+
 export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) => {
   const soloControlli = String((req.query as any)?.soloControlli ?? '') === '1';
   // Solo i processi interni del server o una chiamata con CRON_SECRET
   if (!isAuthorizedJob(req)) {
     res.status(401).json({ error: 'unauthorized' }); return;
   }
+  // lavori sospesi ripresi SOLO dopo il controllo di autenticazione (prima: anche per richieste non autorizzate)
+  await riprendiRegistrazioni().catch(() => {});
 
   if (!migrationDone) {
     await sql`ALTER TABLE autopost_queue ADD COLUMN IF NOT EXISTS silenzioso boolean`.catch(() => {});
@@ -2235,7 +2264,18 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       if (registrato !== undefined) break;
       await new Promise(r => setTimeout(r, [1000, 3000, 0][tentativoReg]));
       }
-      if (registrato === undefined) console.error(`[autopost] ${userId}: messaggio pubblicato ma NON registrato dopo 3 tentativi (nessun controllo prezzi): ${post?.id}`);
+      if (registrato === undefined) {
+        // non è considerato completato: la registrazione è conservata su disco e ritentata a ogni ciclo di pubblicazione
+        console.error(`[autopost] ${userId}: messaggio pubblicato ma NON registrato dopo 3 tentativi: ${post?.id} — conservato per un nuovo tentativo`);
+        Sospesi.salva({ chiave: `r:${postReg.id}`, tipo: 'registrazione', prossimo: Date.now() + 5 * 60_000, tentativi: 3, dati: {
+          userId, destCh: destCh ?? null, generazione: invioAperto ? (invioAperto as any).generazione ?? null : null,
+          riga: { id: postReg.id, user_id: userId, emoji: pubEmoji, title: pubTitle, image: postReg.image ?? '',
+            original_price: postReg.originalPrice ?? 0, discounted_price: postReg.discountedPrice ?? 0, discount_percent: postReg.discountPercent ?? 0,
+            platform: postReg.platform ?? 'amazon', source_url: postReg.sourceUrl ?? '', product_id: postReg.productId ?? '', custom_text: postReg.customText ?? '',
+            layout_id: postReg.layoutId ?? '', is_historical_low: postReg.isHistoricalLow ?? false, is_multi: isMulti,
+            multi_items: isMulti ? JSON.stringify(postsArr) : null, chat_id: chatId, message_id: messageId, published_at: new Date().toISOString(),
+            dest_channel: destCh ?? null, reply_markup: replyMarkup ? JSON.stringify(replyMarkup) : null } } });
+      }
       if (registrato === null) console.warn(`[autopost] ${userId}: canale ${destCh ?? '(principale)'} eliminato durante la pubblicazione — messaggio non registrato (nessun controllo prezzi)`);
       invioAperto?.fine();
 

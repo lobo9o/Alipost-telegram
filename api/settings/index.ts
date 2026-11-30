@@ -167,11 +167,9 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   // dall'elenco non cancella nulla; la cancellazione definitiva è il cestino del pannello). Lock condiviso: un salvataggio non si
   // intreccia con un'eliminazione in corso (e la riaggiunta di un canale appena eliminato avviene dopo, su dati puliti).
   // Un canale eliminato dal pannello non può essere ricreato da un salvataggio (anche obsoleto, es. Mini App aperta da prima)
+  const msgEliminato = (c: string) => `Il canale ${c} è stato eliminato dal pannello di amministrazione. Ricarica la configurazione; per usarlo di nuovo va prima riammesso dall'amministratore.`;
   const eliminato = await canaleBloccatoDaEliminazione(sql, userId, channels);
-  if (eliminato) {
-    res.status(409).json({ error: `Il canale ${eliminato} è stato eliminato dal pannello di amministrazione. Ricarica la configurazione; per usarlo di nuovo va prima riammesso dall'amministratore.` });
-    return;
-  }
+  if (eliminato) { res.status(409).json({ error: msgEliminato(eliminato) }); return; }
   const [prima] = await sql`SELECT data FROM settings WHERE user_id = ${userId}`.catch(() => [] as any[]);
   const lettoPrima = leggiImpostazioni(prima?.data);
   const vecchi: string[] = lettoPrima.ok && Array.isArray(lettoPrima.data.channels) ? lettoPrima.data.channels.map(String) : [];
@@ -184,9 +182,13 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     return;
   }
   let scritte: any[] = [];
+  let bloccatoInTx: string | null = null;
   try {
     await sql.begin(async (tx: any) => {
       await tx`SELECT pg_advisory_xact_lock_shared(hashtext(${'postdealbot:canali:' + userId.split(':')[0]}))`;
+      // ricontrollo sotto lock: un'eliminazione arrivata fra il primo controllo e la scrittura blocca il salvataggio
+      bloccatoInTx = await canaleBloccatoDaEliminazione(tx, userId, channels);
+      if (bloccatoInTx) return;
       scritte = await tx`
         INSERT INTO settings (user_id, data, updated_at) VALUES (${userId}, ${tx.json(toSave)}, now())
         ON CONFLICT (user_id) DO UPDATE
@@ -196,6 +198,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       `;
     });
   } finally { for (const p of preparazioni) p.libera(); }
+  if (bloccatoInTx) { res.status(409).json({ error: msgEliminato(bloccatoInTx) }); return; }
   if (!scritte.length) {
     console.warn('[settings] SAVE userId:', userId, '— rifiutato: impostazioni modificate nel frattempo (versione', versione, ')');
     res.status(409).json({ error: 'Le impostazioni sono state modificate da un altro dispositivo o dall\'amministratore. Ricarica la pagina. Nessun dato è stato modificato.' });
