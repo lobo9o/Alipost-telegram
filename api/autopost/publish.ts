@@ -5,6 +5,8 @@ import { withErrorHandler, isAuthorizedJob } from '../_utils.js';
 import { checkPostPrice } from '../_priceCheck.js';
 import { getProductEmoji } from '../_titleFormat.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
+import { esitoTelegram, decidiChiusura, registraChiusura, type EsitoTelegram } from '../../lib/esitoTelegram.js';
+import { provaBloccare, sblocca, chiaveMessaggio } from '../../lib/bloccoMessaggi.js';
 import { generateTerminataImageServer } from '../_imageServer.js';
 import { wrapWithPostTap, type PostTapConfig } from '../../lib/postTap.js';
 import crypto from 'crypto';
@@ -2276,6 +2278,12 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
         }
 
         if (!check.valid) {
+          // un solo intervento alla volta sullo stesso messaggio (ciclo prezzi, Price Watch, modifica manuale)
+          const chiaveMsg = chiaveMessaggio(pub.chatId, pub.messageId, pub.id);
+          if (!provaBloccare(chiaveMsg)) { console.log(`[autopost] ${pub.id}: messaggio già in modifica da un altro controllo, salto`); continue; }
+          try {
+          const [attuale] = await sql`SELECT terminata FROM published_posts WHERE id = ${pub.id}`.catch(() => [null] as any[]);
+          if (!attuale || attuale.terminata) { console.log(`[autopost] ${pub.id}: già chiuso o non più presente, salto`); continue; }
           console.log(`[autopost] offerta scaduta: ${String(pub.title ?? '').slice(0, 40)} — ${check.reason}`);
           // Se il post appartiene a un profilo secondario (main userId che gestisce canali secondari),
           // carica le impostazioni del profilo specifico del canale invece del profilo principale.
@@ -2380,6 +2388,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
 
           const termKeyboard = !pub.isMulti ? await terminataReplyMarkup(pub as any, [pubUserId, userId, baseUserId]) : undefined;
           console.log(`[autopost] terminata: chatId=${chatIdStr} msgId=${msgIdNum} img=${!!termImg} mode=${telegramMode} tastiera=${termKeyboard ? (pub as any).replyMarkup ? 'salvata' : 'ricostruita' : 'nessuna'}`);
+          let esitoModifica: EsitoTelegram = 'ok';   // 'keep' senza nuova immagine: nessuna modifica necessaria
           if (chatIdStr && msgIdNum) {
             if (termImg) {
               const mediaObj: Record<string, any> = { type: 'photo', media: 'attach://photo' };
@@ -2395,23 +2404,31 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
               if (termKeyboard) form.append('reply_markup', JSON.stringify(termKeyboard));
               form.append('photo', new Blob([termImg], { type: 'image/jpeg' }), 'photo');
               const tgR = await fetch(`${tgBase}/editMessageMedia`, { method: 'POST', body: form }).catch(() => null);
-              const tgD = tgR ? await tgR.json().catch(() => ({ ok: false })) as any : { ok: false };
-              console.log(`[autopost] terminata Telegram: ok=${tgD.ok}${tgD.ok ? '' : ' err=' + tgD.description}`);
+              const tgD = tgR ? await tgR.json().catch(() => null) as any : null;
+              esitoModifica = esitoTelegram(tgD);
+              console.log(`[autopost] terminata Telegram: ok=${!!tgD?.ok}${tgD?.ok ? '' : ' err=' + tgD?.description} → ${esitoModifica}`);
             } else if (termCaption !== undefined) {
               // Nessuna nuova immagine ma cambio testo
               const captR = await fetch(`${tgBase}/editMessageCaption`, {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ chat_id: chatIdStr, message_id: msgIdNum, caption: termCaption.slice(0, 1024), parse_mode: 'HTML', ...(termKeyboard ? { reply_markup: termKeyboard } : {}) }),
               }).catch(() => null);
-              const captD = captR ? await captR.json().catch(() => ({ ok: false })) as { ok: boolean } : { ok: false };
-              if (!captD.ok) {
-                await fetch(`${tgBase}/editMessageText`, {
+              const captD = captR ? await captR.json().catch(() => null) as any : null;
+              esitoModifica = esitoTelegram(captD);
+              if (!captD?.ok && esitoModifica === 'richiesta') {
+                // messaggio senza didascalia (solo testo): si prova editMessageText
+                const txtR = await fetch(`${tgBase}/editMessageText`, {
                   method: 'POST', headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ chat_id: chatIdStr, message_id: msgIdNum, text: termCaption.slice(0, 4096), parse_mode: 'HTML', ...(termKeyboard ? { reply_markup: termKeyboard } : {}) }),
-                }).catch(() => {});
+                }).catch(() => null);
+                esitoModifica = esitoTelegram(txtR ? await txtR.json().catch(() => null) as any : null);
               }
             }
-            await sql`UPDATE published_posts SET terminata = true WHERE id = ${pub.id}`.catch(() => {});
+            // database e canale coerenti: si registra la chiusura solo se Telegram è aggiornato o il messaggio non esiste più
+            const decisione = decidiChiusura(chiaveMsg, esitoModifica);
+            if (!decisione.registra) { console.warn(`[autopost] ${pub.id}: chiusura NON registrata — ${decisione.nota}`); continue; }
+            if (decisione.nota) console.warn(`[autopost] ${pub.id}: ${decisione.nota}`);
+            await registraChiusura(() => sql`UPDATE published_posts SET terminata = true WHERE id = ${pub.id}`, `autopost ${pub.id}`);
             if (cfg.emojiAnimated?.enabled !== false) {
               // buildMessage restituisce emoji raw — serve wrappare in <tg-emoji> prima di applyCustomEmoji.
               // 'append'/'only': usa termCaption (nuovo testo).
@@ -2454,6 +2471,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
               }
             }
           }
+                  } finally { sblocca(chiaveMsg); }
         }
       }
     } catch (e) {

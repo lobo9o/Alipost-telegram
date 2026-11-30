@@ -4,6 +4,7 @@ import { verificaCanale, verificaMessaggio, rifiuta } from '../../lib/proprietaC
 import { isInternalRequest, withErrorHandler, allowMethods, requireUserId } from '../_utils.js';
 import { getProductEmoji } from '../_titleFormat.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
+import { esitoTelegram, chiusuraRegistrabile } from '../../lib/esitoTelegram.js';
 import { generateTerminataImageServer } from '../_imageServer.js';
 import { generateTemplateImageServer, parseTemplateCfg, keyboardForPublishedId } from '../autopost/publish.js';
 import { wrapWithPostTap, type PostTapConfig } from '../../lib/postTap.js';
@@ -634,7 +635,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     }
 
     let tgRes: Response;
-    let tgData: { ok: boolean; description?: string };
+    let tgData: { ok: boolean; description?: string; error_code?: number } | null;
     // Tastiera originale del post (Telegram la cancella se l'edit non la rimanda).
     // Multi terminato per intero: nessuna tastiera, come nel path automatico.
     const termKb = (terminata && multiItemAll) ? undefined : await keyboardForPublishedId(id).catch(() => undefined);
@@ -653,26 +654,33 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       form.append('media', JSON.stringify(mediaObj));
       if (termKb) form.append('reply_markup', JSON.stringify(termKb));
       form.append('photo', new Blob([imgBuffer], { type: 'image/jpeg' }), 'photo');
-      tgRes = await fetch(`${tgBase}/editMessageMedia`, { method: 'POST', body: form });
-      tgData = await tgRes.json() as { ok: boolean; description?: string };
+      tgRes = await fetch(`${tgBase}/editMessageMedia`, { method: 'POST', body: form }).catch(() => null as any);
+      tgData = tgRes ? await tgRes.json().catch(() => null) as any : null;
     } else if (caption !== undefined) {
       tgRes = await fetch(`${tgBase}/editMessageCaption`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chat_id: chatId, message_id: messageId, caption: safeCaption(caption, 1024), parse_mode: 'HTML', ...(termKb ? { reply_markup: termKb } : {}) }),
-      });
-      tgData = await tgRes.json() as { ok: boolean; description?: string };
-      if (!tgData.ok && tgData.description?.includes('there is no caption')) {
+      }).catch(() => null as any);
+      tgData = tgRes ? await tgRes.json().catch(() => null) as any : null;
+      if (tgData && !tgData.ok && tgData.description?.includes('there is no caption')) {
         tgRes = await fetch(`${tgBase}/editMessageText`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chat_id: chatId, message_id: messageId, text: safeCaption(caption, 4096), parse_mode: 'HTML', ...(termKb ? { reply_markup: termKb } : {}) }),
-        });
-        tgData = await tgRes.json() as { ok: boolean; description?: string };
+        }).catch(() => null as any);
+        tgData = tgRes ? await tgRes.json().catch(() => null) as any : null;
       }
     } else {
       tgData = { ok: true }; // keep mode senza nuova immagine: niente da fare
     }
 
-    // Aggiorna DB terminata SEMPRE (indipendentemente dal risultato Telegram)
+    // Database coerente con Telegram (prima: chiusura registrata SEMPRE, anche se la modifica falliva)
+    const esitoTg = esitoTelegram(tgData);
+    if (terminata && !chiusuraRegistrabile(esitoTg)) {
+      const msg = esitoTg === 'temporaneo' ? 'Telegram non raggiungibile o occupato: riprova fra poco (offerta non segnata come terminata)'
+        : esitoTg === 'permessi' ? 'Il bot non ha i permessi per modificare il messaggio (offerta non segnata come terminata)'
+        : `Telegram ha rifiutato la modifica: ${tgData?.description ?? 'errore'} (offerta non segnata come terminata)`;
+      res.status(esitoTg === 'temporaneo' ? 503 : esitoTg === 'permessi' ? 403 : 502).json({ error: msg, esito: esitoTg }); return;
+    }
     if (terminata) {
       if (typeof multiItemIndex === 'number') {
         // Marca solo il singolo item come terminato + aggiorna terminata row se tutti terminati
@@ -714,7 +722,8 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       }
     }
 
-    if (!tgData.ok) { res.status(500).json({ error: `Telegram: ${tgData.description ?? 'errore'}` }); return; }
+    if (!tgData?.ok && !(esitoTg === 'gia' || (terminata && esitoTg === 'non-disponibile'))) { res.status(500).json({ error: `Telegram: ${tgData?.description ?? 'errore'}`, esito: esitoTg }); return; }
+    if (esitoTg === 'non-disponibile') { res.json({ ok: true, nota: 'Messaggio non più presente su Telegram: offerta segnata come terminata' }); return; }
 
     // Riapplica emoji animate dopo ogni edit (editMessageCaption le perde)
     // Wrappa le emoji di testo in <tg-emoji> prima di chiamare applyCustomEmoji

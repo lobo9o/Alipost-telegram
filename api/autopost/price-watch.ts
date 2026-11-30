@@ -5,6 +5,8 @@ import { buildMessage } from '../_buildMessage.js';
 import { checkPostPrice } from '../_priceCheck.js';
 import { generateTemplateImageServer, parseTemplateCfg, ensureReplyMarkupCol, terminataReplyMarkup } from './publish.js';
 import { applyCustomEmoji } from '../../lib/applyCustomEmoji.js';
+import { esitoTelegram, decidiChiusura, registraChiusura, type EsitoTelegram } from '../../lib/esitoTelegram.js';
+import { conMessaggio, chiaveMessaggio } from '../../lib/bloccoMessaggi.js';
 import { parsePriceText } from '../../lib/parsePrice.js';
 
 // In-memory: timestamp dell'ultimo check per ogni post (reset al riavvio)
@@ -70,6 +72,7 @@ async function getCurrentPrice(post: any, cfg: Record<string, any>): Promise<{ p
 }
 
 async function terminatePost(post: any, currentPrice: number, cfg: Record<string, any>) {
+  let esitoModifica: EsitoTelegram = 'ok';   // nessuna modifica necessaria (es. 'keep' senza immagine)
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
   if (!botToken) {
     await sql`UPDATE published_posts SET terminata = true WHERE id = ${post.id}`.catch(() => {});
@@ -212,8 +215,9 @@ async function terminatePost(post: any, currentPrice: number, cfg: Record<string
       if (termKeyboard) form.append('reply_markup', JSON.stringify(termKeyboard));
       form.append('photo', new Blob([termImg], { type: 'image/jpeg' }), 'photo');
       const tgR = await fetch(`${tgBase}/editMessageMedia`, { method: 'POST', body: form }).catch(() => null);
-      const tgD = tgR ? await tgR.json().catch(() => ({ ok: false })) as any : { ok: false };
-      console.log(`[price-watch] Telegram editMessageMedia: ok=${tgD.ok}${tgD.ok ? '' : ' err=' + tgD.description}`);
+      const tgD = tgR ? await tgR.json().catch(() => null) as any : null;
+      esitoModifica = esitoTelegram(tgD);
+      console.log(`[price-watch] Telegram editMessageMedia: ok=${!!tgD?.ok}${tgD?.ok ? '' : ' err=' + tgD?.description} → ${esitoModifica}`);
     } else if (caption !== undefined) {
       const tgBody = { chat_id: chatId, message_id: msgId, caption: caption.slice(0, 1024), parse_mode: 'HTML', ...(termKeyboard ? { reply_markup: termKeyboard } : {}) };
       const tgR = await fetch(`${tgBase}/editMessageCaption`, {
@@ -221,18 +225,24 @@ async function terminatePost(post: any, currentPrice: number, cfg: Record<string
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(tgBody),
       }).catch(() => null);
-      const tgD = tgR ? await tgR.json().catch(() => ({ ok: false })) as any : { ok: false };
-      if (!tgD.ok) {
-        await fetch(`${tgBase}/editMessageText`, {
+      const tgD = tgR ? await tgR.json().catch(() => null) as any : null;
+      esitoModifica = esitoTelegram(tgD);
+      if (!tgD?.ok && esitoModifica === 'richiesta') {
+        const txtR = await fetch(`${tgBase}/editMessageText`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chat_id: chatId, message_id: msgId, text: terminataText.slice(0, 4096), parse_mode: 'HTML', ...(termKeyboard ? { reply_markup: termKeyboard } : {}) }),
-        }).catch(() => {});
+        }).catch(() => null);
+        esitoModifica = esitoTelegram(txtR ? await txtR.json().catch(() => null) as any : null);
       }
     }
   }
 
-  await sql`UPDATE published_posts SET terminata = true WHERE id = ${post.id}`.catch(() => {});
+  // database e canale coerenti: chiusura registrata solo se Telegram è aggiornato o il messaggio non esiste più
+  const decisione = decidiChiusura(chiaveMessaggio(post.chatId, post.messageId, post.id), esitoModifica);
+  if (!decisione.registra) { console.warn(`[price-watch] ${post.id}: chiusura NON registrata — ${decisione.nota}`); return; }
+  if (decisione.nota) console.warn(`[price-watch] ${post.id}: ${decisione.nota}`);
+  await registraChiusura(() => sql`UPDATE published_posts SET terminata = true WHERE id = ${post.id}`, `price-watch ${post.id}`);
 
   // Re-applica emoji animate MTProto dopo ogni edit Bot API (le entità custom vengono perse).
   // 'keep' con immagine: usa testo originale (invariato nel messaggio ma entità perse per editMedia)
@@ -254,6 +264,15 @@ async function terminatePost(post: any, currentPrice: number, cfg: Record<string
     applyCustomEmoji({ baseUserId, chatId: String(chatId), messageId: Number(msgId), htmlText: htmlForEmoji, enabled: true }).catch(() => {});
   }
   console.log(`[price-watch] terminato: ${post.id} (${post.productId} ${Number(post.discountedPrice)}→${currentPrice})`);
+}
+
+// un solo intervento alla volta sullo stesso messaggio; se nel frattempo è stato chiuso da un altro controllo non si tocca
+async function chiudiConBlocco(post: any, prezzo: number, cfg: Record<string, any>) {
+  await conMessaggio(chiaveMessaggio(post.chatId, post.messageId, post.id), async () => {
+    const [a] = await sql`SELECT terminata FROM published_posts WHERE id = ${post.id}`.catch(() => [null] as any[]);
+    if (!a || a.terminata) return;
+    await terminatePost(post, prezzo, cfg);
+  });
 }
 
 export async function runPriceWatchCheck() {
@@ -329,7 +348,7 @@ export async function runPriceWatchCheck() {
     if (unavailable) {
       console.log(`[price-watch] terminata (non disponibile): ${post.id} ${post.productId}`);
       nullHits.delete(post.id);
-      await terminatePost(post, 0, cfg);
+      await chiudiConBlocco(post, 0, cfg);
       continue;
     }
 
@@ -342,7 +361,7 @@ export async function runPriceWatchCheck() {
       if (hits >= 3) {
         console.log(`[price-watch] terminata (3 null consecutivi): ${post.id} ${post.productId}`);
         nullHits.delete(post.id);
-        await terminatePost(post, 0, cfg);
+        await chiudiConBlocco(post, 0, cfg);
       }
       continue;
     }
@@ -353,7 +372,7 @@ export async function runPriceWatchCheck() {
     if (currentPrice <= storedPrice * 1.02) continue;
 
     lastChecked.set(post.id, now);
-    await terminatePost(post, currentPrice, cfg);
+    await chiudiConBlocco(post, currentPrice, cfg);
   }
 }
 
