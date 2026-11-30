@@ -2,6 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import sql from '../../lib/db.js';
 import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
 import { withErrorHandler, allowMethods, requireUserId, isInternalRequest } from '../_utils.js';
+import { conCanaleConfigurato } from '../../lib/canaliConfigurati.js';
 import { checkAndMarkHistoricalLow } from '../_historicalLow.js';
 import { checkPostPrice } from '../_priceCheck.js';
 import { conPriorita } from '../../lib/amazonContesto.js';
@@ -88,10 +89,13 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   // Salviamo generatedImage nel DB — serve al cron per pubblicare con overlay
   // Viene strippato solo dalla risposta GET per non appesantire il polling
   await checkAndMarkHistoricalLow(userId, postsForDb);
-  const [row] = await sql`
+  // Solo se il canale di destinazione è ancora configurato (stesso lock dell'eliminazione dal pannello)
+  const inserite = await conCanaleConfigurato(sql, userId, destChannel ?? null, tx => tx`
     INSERT INTO autopost_queue (id, user_id, posts, status, scheduled, silenzioso, immediate, dest_channel)
-    VALUES (${id}, ${userId}, ${sql.json(postsForDb)}, ${status}, ${scheduled}, ${silenzioso}, ${immediate}, ${destChannel})
+    VALUES (${id}, ${userId}, ${tx.json(postsForDb)}, ${status}, ${scheduled}, ${silenzioso}, ${immediate}, ${destChannel})
     RETURNING id, posts, status, scheduled, silenzioso, created_at AS "createdAt"
-  `;
+  `);
+  if (inserite === null) { res.status(409).json({ error: 'Canale non più configurato' }); return; }
+  const [row] = inserite as any[];
   res.status(201).json(row);
 });

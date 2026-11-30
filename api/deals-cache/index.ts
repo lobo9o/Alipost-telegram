@@ -3,6 +3,7 @@ import { withErrorHandler, requireUserId, getUserId, isAuthorizedJob } from '../
 import { getToken, runAmazonSearch, runBrandKeywordsSearch, DEFAULT_BRAND_KEYWORDS, MARKETPLACE_DOMAINS, MARKETPLACE_CURRENCY } from '../_amazonSearch.js';
 import sql from '../../lib/db.js';
 import { resolveAmazonCreds, searchLinkTag, hasUnexpectedEnvTag } from '../../lib/amazonCreds.js';
+import { conCanaleConfigurato } from '../../lib/canaliConfigurati.js';
 
 // Aggiornamento pianificato: timer interno del server oppure CRON_SECRET (confronto a tempo costante).
 // Una chiamata interna per conto di un utente (x-internal-user-id) resta un aggiornamento del suo profilo.
@@ -266,9 +267,9 @@ async function refreshUserCacheUnlocked(userId: string): Promise<void> {
   // Nota: Creators API non supporta customerReviews — le stelle vengono scaricate
   // dalla pagina prodotto in autopost/publish.ts al momento della pubblicazione
 
-  // Upsert tutto in deals_cache
-  for (const p of allProducts) {
-    await sql`
+  // Upsert tutto in deals_cache — solo se il profilo esiste ancora (eliminato durante l'aggiornamento → nulla viene ricreato)
+  const salvati = await conCanaleConfigurato(sql, userId, null, async tx => { for (const p of allProducts) {
+    await tx`
       INSERT INTO deals_cache (id, user_id, platform, product_id, title, image,
         original_price, discounted_price, discount_percent, currency, category,
         search_index, url, affiliate_url, rating, review_count, brand_keyword, found_at)
@@ -286,7 +287,8 @@ async function refreshUserCacheUnlocked(userId: string): Promise<void> {
         rating = EXCLUDED.rating, review_count = EXCLUDED.review_count,
         brand_keyword = EXCLUDED.brand_keyword, found_at = now()
     `;
-  }
+  } return true; });
+  if (salvati === null) { console.log(`[deals-cache] ${userId}: profilo eliminato durante l'aggiornamento, cache non salvata`); return; }
 
   // Rimuovi prodotti vecchi (trovati più di 48h fa e non aggiornati ora)
   await sql`

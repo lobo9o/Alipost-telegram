@@ -1,4 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { conCanaleConfigurato, filtroPostConfigurati, profiloConfigurato } from '../../lib/canaliConfigurati.js';
 import sql from '../../lib/db.js';
 import { redactSecrets } from '../../lib/redact.js';
 import { withErrorHandler, isAuthorizedJob } from '../_utils.js';
@@ -1326,6 +1327,14 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       }
       isMulti = Array.isArray(postsArr) && postsArr.length > 1;
 
+      // Canale di destinazione eliminato dal pannello: la bozza non va pubblicata né controllata (nessuna chiamata Amazon)
+      if (candidate.dest_channel && !(await profiloConfigurato(sql, userId, String(candidate.dest_channel)).catch(() => true))) {
+        console.log(`[autopost] bozza scartata: canale ${candidate.dest_channel} non più configurato per ${userId}`);
+        await sql`DELETE FROM autopost_queue WHERE id = ${candidate.id} AND status = 'draft'`.catch(() => {});
+        triedIds.push(candidate.id as string);
+        continue;
+      }
+
       // Salta se il post è già stato terminato manualmente
       if (!isMulti && candidatePost.id) {
         const [alreadyTerm] = await sql`
@@ -2169,7 +2178,8 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       const pubEmoji = isMulti ? '🗂️' : (post.emoji ?? '');
       const pubTitle = isMulti ? `Post multiplo (${postsArr.length} prodotti)` : (post.title ?? '');
       await ensureReplyMarkupCol();
-      await sql`
+      const postReg = post!;   // il callback della transazione non eredita il restringimento del tipo
+      const registrato = await conCanaleConfigurato(sql, userId, destCh ?? null, tx => tx`
         INSERT INTO published_posts (
           id, user_id, emoji, title, image,
           original_price, discounted_price, discount_percent,
@@ -2177,14 +2187,14 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
           layout_id, is_historical_low, is_multi, multi_items, chat_id, message_id, published_at, last_checked_at, dest_channel,
           reply_markup
         ) VALUES (
-          ${post.id}, ${userId}, ${pubEmoji}, ${pubTitle}, ${post.image ?? ''},
-          ${post.originalPrice ?? 0}, ${post.discountedPrice ?? 0}, ${post.discountPercent ?? 0},
-          ${post.platform ?? 'amazon'}, ${post.sourceUrl ?? ''}, ${post.productId ?? ''},
-          ${post.customText ?? ''}, ${post.layoutId ?? ''}, ${post.isHistoricalLow ?? false},
+          ${postReg.id}, ${userId}, ${pubEmoji}, ${pubTitle}, ${postReg.image ?? ''},
+          ${postReg.originalPrice ?? 0}, ${postReg.discountedPrice ?? 0}, ${postReg.discountPercent ?? 0},
+          ${postReg.platform ?? 'amazon'}, ${postReg.sourceUrl ?? ''}, ${postReg.productId ?? ''},
+          ${postReg.customText ?? ''}, ${postReg.layoutId ?? ''}, ${postReg.isHistoricalLow ?? false},
           ${isMulti}, ${multiItemsForDB}, ${chatId}, ${messageId}, now(),
-          ${String(post.customText ?? '').toUpperCase().includes('ERRORE') ? null : sql`now()`},
+          ${String(postReg.customText ?? '').toUpperCase().includes('ERRORE') ? null : tx`now()`},
           ${destCh ?? null},
-          ${replyMarkup ? sql.json(replyMarkup as any) : null}
+          ${replyMarkup ? tx.json(replyMarkup as any) : null}
         )
         ON CONFLICT (id) DO UPDATE SET
           chat_id = EXCLUDED.chat_id,
@@ -2192,7 +2202,8 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
           is_multi = EXCLUDED.is_multi,
           multi_items = EXCLUDED.multi_items,
           reply_markup = COALESCE(EXCLUDED.reply_markup, published_posts.reply_markup)
-      `.catch((e: any) => console.error('[autopost] published_posts insert error:', e?.message));
+      `).catch((e: any) => { console.error('[autopost] published_posts insert error:', e?.message); return undefined; });
+      if (registrato === null) console.warn(`[autopost] ${userId}: canale ${destCh ?? '(principale)'} eliminato durante la pubblicazione — messaggio non registrato (nessun controllo prezzi)`);
 
       // Mantieni solo gli ultimi 100 post per canale
       sql`
@@ -2264,6 +2275,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
         ? await sql`
           SELECT ${selectCols} FROM published_posts
           WHERE (user_id = ${userId} OR user_id LIKE ${secondaryPattern})
+            AND ${filtroPostConfigurati(sql, userId)}
             AND NOT COALESCE(terminata, false)
             AND custom_text ILIKE '%ERRORE%'
             AND published_at < now() - interval '5 minutes'
@@ -2286,6 +2298,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
         ? await sql`
           SELECT ${selectCols} FROM published_posts
           WHERE (user_id = ${userId} OR user_id LIKE ${secondaryPattern})
+            AND ${filtroPostConfigurati(sql, userId)}
             AND NOT COALESCE(terminata, false)
             AND (custom_text NOT ILIKE '%ERRORE%' OR custom_text IS NULL)
             AND published_at < now() - interval '30 minutes'

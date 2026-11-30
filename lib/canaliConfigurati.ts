@@ -1,0 +1,150 @@
+// Fonte unica dei canali configurati: la tabella settings, letta con la STESSA logica del pannello PostDeal Admin
+// (api/admin/dashboard.ts → getData): per ogni utente radice, i canali in data.channels del profilo principale e dei
+// profili secondari "radice:canale". Le righe *_dev sono l'istanza di sviluppo (nascoste dal pannello, gestite a parte).
+// Nessun elenco statico di ID. Un canale OFF (attivo=false) resta configurato: si rispetta il suo stato, non si cancella nulla.
+// La data dell'ultima pubblicazione non conta.
+//
+// Concorrenza: l'eliminazione di un canale prende un lock consultivo ESCLUSIVO per utente radice; chi crea dati per un
+// canale (bozze, coda, cache, post pubblicati) prende lo stesso lock CONDIVISO, ricontrolla che il canale esista e scrive
+// nella stessa transazione. Così un processo partito prima della cancellazione non può ricreare i dati appena eliminati.
+
+type Db = any;   // postgres.Sql o TransactionSql
+
+// Disattivazione controllata senza nuovo deploy: CANALI_PROTEZIONE=off → comportamento precedente (nessun filtro né rifiuto).
+// L'eliminazione dal cestino resta comunque definitiva.
+export const protezioneAttiva = () => String(process.env.CANALI_PROTEZIONE ?? 'on').toLowerCase() !== 'off';
+
+export interface CanaleUfficiale { channelId: string; profileId: string; attivo: boolean }
+
+const leggi = (d: unknown): Record<string, any> => {
+  if (typeof d === 'string') { try { return JSON.parse(d); } catch { return {}; } }
+  return (d && typeof d === 'object') ? d as Record<string, any> : {};
+};
+export const radiceDi = (userId: string) => String(userId).split(':')[0];
+export const canaleDi = (userId: string) => (String(userId).includes(':') ? String(userId).split(':').slice(1).join(':') : null);
+
+/** Come il pannello: radice → (canale → profilo e stato). Il profilo secondario prevale sul principale. */
+export function canaliDaSettings(rows: { user_id: string; data: unknown }[], { includiDev = false } = {}) {
+  const out = new Map<string, Map<string, CanaleUfficiale>>();
+  for (const r of rows) {
+    const uid = String(r.user_id);
+    if (!includiDev && uid.endsWith('_dev')) continue;
+    const root = radiceDi(uid); const cfg = leggi(r.data);
+    if (!out.has(root)) out.set(root, new Map());
+    const m = out.get(root)!;
+    for (const ch of (Array.isArray(cfg.channels) ? cfg.channels.filter(Boolean) : [])) {
+      const id = String(ch);
+      if (!m.has(id) || uid.includes(':')) m.set(id, { channelId: id, profileId: uid, attivo: !!cfg.attivo });
+    }
+  }
+  return out;
+}
+
+async function righeDi(db: Db, root: string) {
+  return db`SELECT user_id, data FROM settings WHERE user_id = ${root} OR split_part(user_id, ':', 1) = ${root}`;
+}
+
+/**
+ * Il canale di destinazione è ancora configurato per questo utente?
+ * channel = null → il profilo principale (deve esistere la sua riga).
+ * Vale anche per i canali OFF: lo stato attivo lo decide il chiamante, come oggi.
+ */
+export async function canaleConfigurato(db: Db, root: string, channel: string | null): Promise<boolean> {
+  const rows = await righeDi(db, root);
+  if (!rows.some((r: any) => String(r.user_id) === root)) return false;
+  if (channel == null || channel === '') return true;
+  if (rows.some((r: any) => String(r.user_id) === `${root}:${channel}`)) return true;
+  return canaliDaSettings(rows, { includiDev: true }).get(root)?.has(String(channel)) ?? false;
+}
+
+/** Profilo (radice o radice:canale) + eventuale canale di destinazione esplicito. */
+export async function profiloConfigurato(db: Db, userId: string, destChannel?: string | null): Promise<boolean> {
+  if (!protezioneAttiva()) return true;
+  return canaleConfigurato(db, radiceDi(userId), destChannel ?? canaleDi(userId));
+}
+
+const chiaveLock = (root: string) => `postdealbot:canali:${root}`;
+
+/**
+ * Esegue fn in una transazione con lock condiviso, solo se il canale è ancora configurato.
+ * Restituisce null (senza eseguire fn) se il canale è stato eliminato.
+ */
+export async function conCanaleConfigurato<T>(db: Db, userId: string, destChannel: string | null | undefined, fn: (tx: Db) => Promise<T>): Promise<T | null> {
+  const root = radiceDi(userId);
+  return db.begin(async (tx: Db) => {
+    await tx`SELECT pg_advisory_xact_lock_shared(hashtext(${chiaveLock(root)}))`;
+    if (!(await profiloConfigurato(tx, userId, destChannel))) return null;
+    return fn(tx);
+  });
+}
+
+/**
+ * Filtro SQL per i controlli prezzo del ciclo di "baseUserId" (alias della tabella: published_posts).
+ * Tiene: i post del profilo principale; i post di profili secondari configurati; i post registrati con un vecchio
+ * identificativo del profilo ma pubblicati in un canale oggi configurato (chat_id = canale di un profilo secondario).
+ * Esclude: i post di canali rimossi. I dati restano nel database (la pulizia è un passo separato).
+ */
+export function filtroPostConfigurati(sql: Db, baseUserId: string) {
+  if (!protezioneAttiva()) return sql`TRUE`;
+  return sql`(
+    published_posts.user_id = ${baseUserId}
+    OR EXISTS (SELECT 1 FROM settings s WHERE s.user_id = published_posts.user_id)
+    OR EXISTS (SELECT 1 FROM settings s WHERE s.user_id = ${baseUserId} || ':' || published_posts.chat_id::text)
+  )`;
+}
+
+export interface EsitoEliminazione { trovato: boolean; condiviso?: boolean; profiloEliminato?: boolean; righe: Record<string, number> }
+
+/**
+ * Eliminazione DEFINITIVA di un canale (pulsante cestino del pannello). Una sola transazione:
+ * 1) lock esclusivo per utente (blocca chi sta creando dati per i suoi canali e lo fa ripartire dopo, senza ricrearli);
+ * 2) toglie il canale dall'elenco; elimina il profilo secondario del canale;
+ * 3) se il canale resta configurato in un altro profilo dello stesso utente → si ferma (dati condivisi, nulla cancellato);
+ * 4) elimina i dati ESCLUSIVI del canale: coda e bozze, post salvati, cache offerte, emoji, tag, template, layout e tastiere
+ *    del profilo del canale (non quelli usati da altri profili), post personalizzati, associazioni Monitor verso il canale,
+ *    quiz del canale e registrazioni dei post pubblicati (→ niente più controlli prezzo).
+ * Conserva: price_history (minimi storici, per prodotto), sessioni Telegram, PostTap, credenziali e dati del profilo principale,
+ * messaggi pubblicati su Telegram (non vengono toccati).
+ */
+export async function eliminaCanale(db: Db, profileId: string, channelId: string): Promise<EsitoEliminazione> {
+  const root = radiceDi(profileId); const K = `${root}:${channelId}`;
+  return db.begin(async (tx: Db) => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext(${chiaveLock(root)}))`;
+    const righe: Record<string, number> = {};
+    const [row] = await tx`SELECT data FROM settings WHERE user_id = ${profileId} FOR UPDATE`;
+    if (!row) return { trovato: false, righe };
+    const cfg = leggi(row.data);
+    cfg.channels = (Array.isArray(cfg.channels) ? cfg.channels : []).filter((c: string) => String(c) !== channelId);
+    let profiloEliminato = false;
+    if (profileId.includes(':') && cfg.channels.length === 0) {
+      await tx`DELETE FROM settings WHERE user_id = ${profileId}`; profiloEliminato = true;
+    } else {
+      await tx`UPDATE settings SET data = ${tx.json(cfg)}, updated_at = NOW() WHERE user_id = ${profileId}`;
+    }
+    if (K !== profileId) righe.settings = (await tx`DELETE FROM settings WHERE user_id = ${K} RETURNING 1`).length;
+    // ancora configurato altrove (stesso canale in un altro profilo dello stesso utente)? → dati condivisi, ci si ferma qui
+    if (await canaleConfigurato(tx, root, channelId)) return { trovato: true, condiviso: true, profiloEliminato, righe };
+
+    const del = async (nome: string, q: Promise<any[]>) => { righe[nome] = (righe[nome] ?? 0) + (await q).length; };
+    // configurazioni del profilo del canale non usate da altri profili (id citato in altre righe = condiviso)
+    const nonCondivisi = (tab: string) => tx.unsafe(`
+      DELETE FROM ${tab} t WHERE t.user_id = $1
+        AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.data::text LIKE '%' || t.id || '%')
+        AND NOT EXISTS (SELECT 1 FROM layouts l WHERE l.user_id <> $1 AND l.keyboard_id = t.id)
+        AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.user_id <> $1 AND (p.template_id = t.id OR p.layout_id = t.id OR p.keyboard_id = t.id))
+        AND NOT EXISTS (SELECT 1 FROM published_posts pp WHERE pp.user_id <> $1 AND pp.layout_id = t.id)
+      RETURNING 1`, [K]);
+    await del('autopost_queue', tx`DELETE FROM autopost_queue WHERE user_id = ${K} OR (user_id = ${root} AND dest_channel = ${channelId} AND status = 'draft') RETURNING 1`);
+    await del('posts', tx`DELETE FROM posts WHERE user_id = ${K} RETURNING 1`);
+    await del('deals_cache', tx`DELETE FROM deals_cache WHERE user_id = ${K} RETURNING 1`);
+    await del('emoji_ids', tx`DELETE FROM emoji_ids WHERE user_id = ${K} RETURNING 1`);
+    await del('tags', tx`DELETE FROM tags WHERE user_id = ${K} RETURNING 1`);
+    for (const t of ['layouts', 'templates', 'keyboards']) await del(t, nonCondivisi(t));
+    await del('custom_posts', tx`DELETE FROM custom_posts WHERE user_id = ${K} RETURNING 1`);
+    await del('tg_monitor_channels', tx`DELETE FROM tg_monitor_channels WHERE user_id = ${K} OR (user_id = ${root} AND dest_channel = ${channelId}) RETURNING 1`);
+    await del('quizzes', tx`DELETE FROM quizzes WHERE user_id IN (${root}, ${K}) AND channel_id = ${channelId} RETURNING 1`);
+    await del('published_posts', tx`DELETE FROM published_posts WHERE user_id = ${K}
+      OR (user_id = ${root} AND (chat_id::text = ${channelId} OR dest_channel = ${channelId})) RETURNING 1`);
+    return { trovato: true, condiviso: false, profiloEliminato, righe };
+  });
+}

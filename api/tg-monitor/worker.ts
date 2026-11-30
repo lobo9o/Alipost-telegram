@@ -1,4 +1,5 @@
 import sql from '../../lib/db.js';
+import { profiloConfigurato } from '../../lib/canaliConfigurati.js';
 import { internalHeaders } from '../../lib/internalAuth.js';
 import { TelegramClient, Api } from 'telegram';
 import { StringSession } from 'telegram/sessions/index.js';
@@ -808,6 +809,13 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
 
   // Profilo canale: userId:destChannel. Non richiede riga settings (creata da channels.ts).
   const profileId = destChannel ? `${userId}:${destChannel}` : userId;
+
+  // Canale di destinazione eliminato (non più nel pannello): nessuna chiamata Amazon/AliExpress, nessuna bozza.
+  // In caso di errore del database si prosegue come prima (l'inserimento in coda ricontrolla comunque).
+  if (!(await profiloConfigurato(sql, userId, destChannel).catch(() => true))) {
+    console.log(`[tg-monitor] ${profileId} — canale non più configurato: messaggio ignorato`);
+    return;
+  }
 
   // Se autopost è disabilitato nel profilo, non salvare nulla. Fallback al profilo base se secondario senza settings.
   const [settingsRow] = await sql<{ data: unknown }[]>`SELECT data FROM settings WHERE user_id = ${profileId}`.catch(() => []);

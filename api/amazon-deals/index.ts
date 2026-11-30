@@ -4,12 +4,13 @@ import { getToken, runAmazonSearch, MARKETPLACE_DOMAINS, MARKETPLACE_CURRENCY, P
 import sql from '../../lib/db.js';
 import { conPriorita } from '../../lib/amazonContesto.js';
 import { resolveAmazonCreds, searchLinkTag } from '../../lib/amazonCreds.js';
+import { conCanaleConfigurato } from '../../lib/canaliConfigurati.js';
 
 async function saveToCache(userId: string, products: any[]): Promise<void> {
   if (!products.length) return;
   try {
-    for (const p of products) {
-      await sql`
+    const ok = await conCanaleConfigurato(sql, userId, null, async tx => { for (const p of products) {
+      await tx`
         INSERT INTO deals_cache (id, user_id, platform, product_id, title, image,
           original_price, discounted_price, discount_percent, currency, category,
           search_index, url, affiliate_url, found_at)
@@ -25,7 +26,8 @@ async function saveToCache(userId: string, products: any[]): Promise<void> {
           search_index = EXCLUDED.search_index, url = EXCLUDED.url,
           affiliate_url = EXCLUDED.affiliate_url, found_at = now()
       `;
-    }
+    } return true; });
+    if (ok === null) { console.log(`[amazon-deals] ${userId}: profilo non più configurato, cache non salvata`); return; }
     console.log(`[amazon-deals] salvati ${products.length} prodotti in cache per userId=${userId}`);
   } catch (e: any) {
     console.warn('[amazon-deals] cache save error:', e.message);

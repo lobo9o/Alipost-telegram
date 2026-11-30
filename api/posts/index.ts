@@ -3,6 +3,7 @@ import sql from '../../lib/db.js';
 import { verificaCanale, rifiuta } from '../../lib/proprietaCanali.js';
 import { withErrorHandler, allowMethods, requireUserId, isAuthorizedJob, isInternalRequest } from '../_utils.js';
 import { provaBloccare, sblocca, chiaveMessaggio } from '../../lib/bloccoMessaggi.js';
+import { conCanaleConfigurato } from '../../lib/canaliConfigurati.js';
 import { buildMessage } from '../_buildMessage.js';
 import { keyboardForPublishedId } from '../autopost/publish.js';
 import { resolveAmazonCreds } from '../../lib/amazonCreds.js';
@@ -343,7 +344,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
 
   const p = req.body ?? {};
   if (!p.id || !p.platform) { res.status(400).json({ error: 'id and platform required' }); return; }
-  const [row] = await sql`
+  const inserito = await conCanaleConfigurato(sql, userId, null, tx => tx`
     INSERT INTO posts (
       id, user_id, platform, source_url, product_id, title, image,
       original_price, discounted_price, discount_percent,
@@ -368,6 +369,8 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
       template_id AS "templateId", layout_id AS "layoutId", emoji,
       coupon, boxcoupon, ship_from_country AS "shipFromCountry",
       stelle, recensioni, cat, author, checkout, keyboard_id AS "keyboardId"
-  `;
+  `);
+  if (inserito === null) { res.status(409).json({ error: 'Canale non più configurato' }); return; }
+  const [row] = inserito as any[];
   res.status(201).json(row);
 });
