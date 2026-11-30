@@ -95,9 +95,16 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   const inserite = await conCanaleConfigurato(sql, userId, destChannel ?? null, tx => tx`
     INSERT INTO autopost_queue (id, user_id, posts, status, scheduled, silenzioso, immediate, dest_channel)
     VALUES (${id}, ${userId}, ${tx.json(postsForDb)}, ${status}, ${scheduled}, ${silenzioso}, ${immediate}, ${destChannel})
+    ON CONFLICT (id) DO NOTHING
     RETURNING id, posts, status, scheduled, silenzioso, created_at AS "createdAt"
   `);
   if (inserite === null) { res.status(409).json({ error: 'Canale non più configurato' }); return; }
-  const [row] = inserite as any[];
+  let [row] = inserite as any[];
+  if (!row) {
+    // stesso id già inserito (nuovo tentativo dopo una risposta persa): idempotente se è dello stesso profilo
+    [row] = await sql`SELECT id, posts, status, scheduled, silenzioso, created_at AS "createdAt" FROM autopost_queue WHERE id = ${id} AND user_id = ${userId}`;
+    if (!row) { res.status(409).json({ error: 'Id già usato' }); return; }
+    res.status(200).json({ ...row, giaPresente: true }); return;
+  }
   res.status(201).json(row);
 });

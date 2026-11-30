@@ -1,5 +1,6 @@
 import sql from '../../lib/db.js';
 import { statoProfilo, firmaGenerazione } from '../../lib/canaliConfigurati.js';
+import * as Sospesi from '../../lib/monitorSospesi.js';
 import { internalHeaders } from '../../lib/internalAuth.js';
 import { TelegramClient, Api } from 'telegram';
 import { StringSession } from 'telegram/sessions/index.js';
@@ -315,6 +316,7 @@ async function startAll() {
   for (const { user_id } of myUsers) {
     await startUser(user_id).catch(e => console.error(`[tg-monitor] errore start ${user_id}:`, e));
   }
+  await riprendiSospesi(myUsers.map(s => s.user_id)).catch(e => console.warn('[tg-monitor] ripresa lavori sospesi:', e?.message ?? e));
 }
 
 async function stopUser(userId: string) {
@@ -780,6 +782,40 @@ const MULTI_INCOMPLETO = process.env.MONITOR_MULTI_INCOMPLETO === 'rinuncia' ? '
 // Messaggi rimandati perché il database non permetteva di verificare il canale (chiave → tentativi). Massimo 500 voci.
 const rinviiVerifica = new Map<string, number>();
 
+/** POST della bozza alla coda, idempotente (stesso id). 'ok' anche se era già stata inserita; errori di rete e 5xx ritentati. */
+async function inviaBozza(profileId: string, corpo: string, firma: string, headers: Record<string, string>): Promise<'ok' | 'rifiutata' | 'fallita'> {
+  for (let tentativo = 0; tentativo < 3; tentativo++) {
+    try {
+      const r = await fetch(`http://localhost:${serverPort}/api/autopost`, { method: 'POST', headers: { ...headers, 'x-generazione-canale': firma }, redirect: 'error', body: corpo, signal: AbortSignal.timeout(30_000) });
+      const testo = await r.text().catch(() => '');
+      if (r.ok) return 'ok';
+      if (r.status === 409) return 'rifiutata';
+      if (r.status < 500) { console.warn(`[tg-monitor] ${profileId} — bozza rifiutata (${r.status}): ${testo.slice(0, 120)}`); return 'rifiutata'; }
+    } catch (e: any) { console.warn(`[tg-monitor] ${profileId} — inserimento bozza: errore di rete (${e?.message ?? e}), tentativo ${tentativo + 1}/3`); }
+    await new Promise(r => setTimeout(r, [2000, 5000, 0][tentativo]));
+  }
+  return 'fallita';
+}
+
+/** All'avvio: riprende i lavori sospesi di questa istanza (messaggi da elaborare, bozze da inserire). */
+async function riprendiSospesi(utenti: string[]) {
+  for (const v of Sospesi.elenca()) {
+    const uid = String(v.dati.userId ?? v.dati.profileId ?? '').split(':')[0];
+    if (!utenti.includes(uid)) continue;
+    const attesa = Math.max(5_000, v.prossimo - Date.now());
+    setTimeout(async () => {
+      if (v.tipo === 'messaggio') {
+        const d = v.dati; processMessage(d.userId, d.urls, d.autoPublish, d.messageText, d.destChannel, d.forceErrore, d.platformFilter).catch(() => {});
+      } else {
+        const esito = await inviaBozza(v.dati.profileId, v.dati.corpo, v.dati.firma, internalHeaders(v.dati.profileId, true));
+        if (esito === 'fallita' && v.tentativi < 5) Sospesi.salva({ ...v, tentativi: v.tentativi + 1, prossimo: Date.now() + v.tentativi * 5 * 60_000 });
+        else Sospesi.rimuovi(v.chiave);
+        console.log(`[tg-monitor] bozza sospesa ${v.chiave}: ${esito}`);
+      }
+    }, attesa);
+  }
+}
+
 async function processMessage(userId: string, urls: string[], autoPublish = false, messageText = '', destChannel: string | null = null, forceErrore = false, platformFilter = 'all', tentativo = 0) {
   // ── Dedup URL-level ATOMICO (prima di qualsiasi await) ────────────────────
   // Node.js è single-thread: nessun await → nessuna race condition tra push+poll.
@@ -822,16 +858,20 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
   }
   if (statoDest === 'sconosciuto') {
     // database non raggiungibile: nessuna chiamata esterna ora; il messaggio viene ripreso più tardi (max 5 volte in ~15 min)
-    const n = (rinviiVerifica.get(urlDedupKey) ?? 0) + 1;
+    const chiaveSosp = `m:${userId}:${urlDedupKey}`;
+    const n = (rinviiVerifica.get(urlDedupKey) ?? Sospesi.elenca().find(x => x.chiave === chiaveSosp)?.tentativi ?? 0) + 1;
     urlSeen.delete(urlDedupKey);
-    if (n > 5) { rinviiVerifica.delete(urlDedupKey); console.warn(`[tg-monitor] ${profileId} — verifica canale non riuscita 5 volte: messaggio abbandonato`); return; }
+    if (n > 5) { rinviiVerifica.delete(urlDedupKey); Sospesi.rimuovi(chiaveSosp); console.warn(`[tg-monitor] ${profileId} — verifica canale non riuscita 5 volte: messaggio abbandonato`); return; }
     rinviiVerifica.set(urlDedupKey, n);
     if (rinviiVerifica.size > 500) rinviiVerifica.delete(rinviiVerifica.keys().next().value as string);
+    // conservato anche su file: sopravvive a un riavvio (ripreso all'avvio del Monitor)
+    Sospesi.salva({ chiave: chiaveSosp, tipo: 'messaggio', prossimo: Date.now() + n * 60_000, tentativi: n,
+      dati: { userId, urls, autoPublish, messageText, destChannel, forceErrore, platformFilter } });
     console.warn(`[tg-monitor] ${profileId} — verifica canale non riuscita: riprovo fra ${n * 60} s`);
     setTimeout(() => processMessage(userId, urls, autoPublish, messageText, destChannel, forceErrore, platformFilter).catch(() => {}), n * 60_000);
     return;
   }
-  rinviiVerifica.delete(urlDedupKey);
+  rinviiVerifica.delete(urlDedupKey); Sospesi.rimuovi(`m:${userId}:${urlDedupKey}`);
   // generazione del canale all'inizio: se il canale viene eliminato (e magari riaggiunto) mentre lavoriamo, la coda rifiuta la bozza
   const firmaCanale = firmaGenerazione(userId, destChannel);
 
@@ -1090,24 +1130,22 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
   // Aggiunge alla coda: tutti i post in un unico elemento (singolo o multiplo)
   // Stesso id a ogni tentativo: un secondo inserimento della stessa bozza è impossibile (chiave primaria).
   // 5xx (es. database momentaneamente non raggiungibile) → fino a 3 tentativi, l'offerta non va persa per un errore breve.
+  // id deterministico: un nuovo tentativo (anche dopo un riavvio o una risposta persa) non crea una seconda bozza
+  const queueId = Sospesi.idBozza(profileId, destChannel, urlKey);
   const queueBody = JSON.stringify({
-    id: crypto.randomUUID(),
+    id: queueId,
     posts: savedPosts,
     status: 'draft',
     scheduled: null,
     immediate: autoPublish,
     destChannel: destChannel ?? undefined,
   });
-  let queueRes!: Response;
-  for (let tentativo = 0; tentativo < 3; tentativo++) {
-    queueRes = await fetch(`http://localhost:${serverPort}/api/autopost`, { method: 'POST', headers: { ...headers, 'x-generazione-canale': firmaCanale }, redirect: 'error', body: queueBody });
-    if (queueRes.status < 500) break;
-    await queueRes.text().catch(() => '');
-    await new Promise(r => setTimeout(r, [2000, 5000, 0][tentativo]));
-  }
-  if (queueRes.status === 409) { console.log(`[tg-monitor] ${profileId} — canale eliminato durante l'elaborazione: bozza non creata`); return; }
-  if (!queueRes.ok) {
-    console.warn('[tg-monitor] errore aggiunta coda:', await queueRes.text());
+  const esitoCoda = await inviaBozza(profileId, queueBody, firmaCanale, headers);
+  if (esitoCoda === 'rifiutata') { console.log(`[tg-monitor] ${profileId} — canale eliminato durante l'elaborazione: bozza non creata`); return; }
+  if (esitoCoda === 'fallita') {
+    // errore di rete o 5xx ripetuti: la bozza pronta (nessuna nuova chiamata Amazon) è conservata su file e ritentata
+    Sospesi.salva({ chiave: `b:${queueId}`, tipo: 'bozza', prossimo: Date.now() + 2 * 60_000, tentativi: 1, dati: { profileId, corpo: queueBody, firma: firmaCanale, autoPublish } });
+    console.warn(`[tg-monitor] ${profileId} — bozza non inserita, conservata per un nuovo tentativo`);
     return;
   }
 
