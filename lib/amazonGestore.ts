@@ -42,7 +42,7 @@ export interface OpzioniGestore {
   attesaMaxMs?: Partial<Record<Priorita, number>>;
   timeoutMs?: number;                            // per singola chiamata
   maxZombiePerAccount?: number;                  // richieste scadute (timeout) ma non ancora terminate davvero: oltre, niente nuovi invii
-  zombieMaxMs?: number;                          // dopo quanto una richiesta scaduta smette di contare (fetch appesa per sempre)
+  zombieAvvisoMs?: number;                       // dopo quanto una richiesta scaduta ancora viva viene segnalata nel log (continua a contare)
   tpdPredefinito?: number;                       // limite giornaliero per account (documentato: 8.640 iniziale); assente = nessuno
   tpdPerAccount?: Record<string, number>;
   riservaTpd?: number;                           // quota del TPD riservata a Monitor, errori di prezzo e ricerca manuale (predefinito 0,1)
@@ -72,14 +72,14 @@ interface StatoAccount {
   minuti: Int32Array; minutoBase: number;
   timerBloccato?: boolean;   // timer di attesa per pausa/TPD (non di ritmo): un nuovo lavoro più importante lo annulla   // invii negli ultimi 1.440 minuti (finestra mobile di 24 h, memoria costante)
 }
-type Metriche = { inviate: number; ok: number; r429: number; errori: number; scartate: number; scadute: number; attese: number[] };
+type Metriche = { inviate: number; ok: number; r429: number; errori: number; scartate: number; scadute: number; zombieLunghi: number; attese: number[] };
 
 interface Config {
   tpsPredefinito: number; tpsPerAccount?: Record<string, number>; tpsGlobale?: number; maxInCorsoPerAccount: number;
   limiteCoda: Record<Priorita, number>; attesaMaxMs: Record<Priorita, number>; timeoutMs: number;
   tentativi429: Record<Priorita, number>; tentativiErrore: Record<Priorita, number>; invecchiamentoMs: number; quotaAffamati: number;
   orologio: Orologio; casuale: () => number;
-  maxZombiePerAccount: number; zombieMaxMs: number; tpdPredefinito?: number; tpdPerAccount?: Record<string, number>; riservaTpd: number;
+  maxZombiePerAccount: number; zombieAvvisoMs: number; tpdPredefinito?: number; tpdPerAccount?: Record<string, number>; riservaTpd: number;
   gruppoQuota: (account: string) => string;
 }
 
@@ -96,7 +96,7 @@ export class GestoreAmazon {
       timeoutMs: opz.timeoutMs ?? 15_000,
       tentativi429: { ...PREDEF.tentativi429, ...opz.tentativi429 }, tentativiErrore: { ...PREDEF.tentativiErrore, ...opz.tentativiErrore },
       invecchiamentoMs: opz.invecchiamentoMs ?? 90_000, quotaAffamati: opz.quotaAffamati ?? 5, orologio: opz.orologio ?? orologioReale, casuale: opz.casuale ?? Math.random,
-      maxZombiePerAccount: opz.maxZombiePerAccount ?? 2, zombieMaxMs: opz.zombieMaxMs ?? 5 * 60_000,
+      maxZombiePerAccount: opz.maxZombiePerAccount ?? 2, zombieAvvisoMs: opz.zombieAvvisoMs ?? 10 * 60_000,
       tpdPredefinito: opz.tpdPredefinito, tpdPerAccount: opz.tpdPerAccount, riservaTpd: opz.riservaTpd ?? 0.1,
       gruppoQuota: opz.gruppoQuota ?? ((a: string) => a),
     } as Config;
@@ -131,7 +131,7 @@ export class GestoreAmazon {
     for (const [k, m] of this.metr) {
       const a = [...m.attese].sort((x, y) => x - y);
       out[k] = { inviate: m.inviate, ok: m.ok, '429': m.r429, errori: m.errori, scartate: m.scartate, scadute: m.scadute,
-        attesaMedianaMs: a[Math.floor(a.length / 2)] ?? 0, attesa95Ms: a[Math.floor(a.length * 0.95)] ?? 0, attesaMaxMs: a[a.length - 1] ?? 0 };
+        zombieLunghi: m.zombieLunghi, attesaMedianaMs: a[Math.floor(a.length / 2)] ?? 0, attesa95Ms: a[Math.floor(a.length * 0.95)] ?? 0, attesaMaxMs: a[a.length - 1] ?? 0 };
     }
     return out;
   }
@@ -166,7 +166,7 @@ export class GestoreAmazon {
   static MAX_ACCOUNT = 200;
   private m(account: string, p: Priorita): Metriche {
     const k = `${account}·${p}`; let m = this.metr.get(k);
-    if (!m) { m = { inviate: 0, ok: 0, r429: 0, errori: 0, scartate: 0, scadute: 0, attese: [] }; this.metr.set(k, m); }
+    if (!m) { m = { inviate: 0, ok: 0, r429: 0, errori: 0, scartate: 0, scadute: 0, zombieLunghi: 0, attese: [] }; this.metr.set(k, m); }
     return m;
   }
   private tpd(account: string) { return this.o.tpdPerAccount?.[account] ?? this.o.tpdPredefinito; }
@@ -179,6 +179,22 @@ export class GestoreAmazon {
   private contaInvio(st: StatoAccount, ora: number) { this.allinea(st, ora); st.minuti[st.minutoBase % 1440]++; }
   /** Invii nelle ultime 24 h (finestra mobile). */
   private usatiOggi(st: StatoAccount) { this.allinea(st, this.o.orologio.now()); let n = 0; for (let i = 0; i < 1440; i++) n += st.minuti[i]; return n; }
+  /** Richieste scadute ancora vive per account (metriche). */
+  zombie(account: string) { return this.account.get(this.o.gruppoQuota(account))?.zombie ?? 0; }
+  /** Conteggi TPD da salvare (es. su file ogni minuto e all'arresto): sopravvivono a un riavvio del bot o del Raspberry. */
+  istantaneaQuote(): Record<string, { minutoBase: number; minuti: number[] }> {
+    const out: Record<string, { minutoBase: number; minuti: number[] }> = {};
+    for (const [k, st] of this.account) { this.allinea(st, this.o.orologio.now()); if (st.minuti.some(x => x > 0)) out[k] = { minutoBase: st.minutoBase, minuti: Array.from(st.minuti) }; }
+    return out;
+  }
+  /** Ripristino all'avvio: i minuti più vecchi di 24 h vengono scartati automaticamente. */
+  ripristinaQuote(q: Record<string, { minutoBase: number; minuti: number[] }>) {
+    for (const [k, v] of Object.entries(q ?? {})) {
+      if (!v || !Array.isArray(v.minuti) || v.minuti.length !== 1440 || !Number.isFinite(v.minutoBase)) continue;
+      const st = this.stato(k); st.minuti = Int32Array.from(v.minuti.map(x => Math.max(0, Math.floor(Number(x) || 0)))); st.minutoBase = v.minutoBase;
+      this.allinea(st, this.o.orologio.now());
+    }
+  }
   /** Invii nelle ultime 24 h per account o gruppo di quota (metriche). */
   usati24h(account: string) { const st = this.account.get(this.o.gruppoQuota(account)); return st ? this.usatiOggi(st) : 0; }
     private intervallo(account: string) { return 1000 / (this.o.tpsPerAccount?.[account] ?? this.o.tpsPredefinito); }
@@ -257,13 +273,14 @@ export class GestoreAmazon {
       this.pianifica(l.account);
     };
     let tmoZombie: unknown;
+    // Una richiesta scaduta conta finché non termina DAVVERO (nessuna scadenza automatica): niente accumulo di richieste reali.
     const fineZombie = () => { if (!l.scadutoInCorso) return; l.scadutoInCorso = false; this.o.orologio.clearTimeout(tmoZombie); st.zombie--; this.pianifica(l.account); };
     const tmo = this.o.orologio.setTimeout(() => {
       ctrl.abort(new Error('timeout'));
       if (!chiudi()) return;
       // la richiesta può essere ancora davvero in corso (fn che ignora il segnale): conta come "zombie" finché non termina
       l.scadutoInCorso = true; st.zombie++;
-      tmoZombie = this.o.orologio.setTimeout(fineZombie, this.o.zombieMaxMs);
+      tmoZombie = this.o.orologio.setTimeout(() => { mm.zombieLunghi++; console.warn(`[amazon-gestore] ${l.account}: richiesta scaduta ancora in corso da oltre ${Math.round(this.o.zombieAvvisoMs / 60_000)} min (continua a contare; nuovi invii fermi se ${this.o.maxZombiePerAccount})`); }, this.o.zombieAvvisoMs);
       errore(null, true);
     }, this.o.timeoutMs);
     let esito: Promise<EsitoChiamata>;
