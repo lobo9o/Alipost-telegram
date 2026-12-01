@@ -1586,12 +1586,19 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
           // non è previsto (né suo, né del master, né credenziali .env).
           if (hasUnexpectedEnvTag(String(r.affiliate_url || r.url || ''), userId, cfg, rowMasterCfg, rowAmazonCreds)) { skippedEnvTag++; return false; }
           if (searchIdxs.length > 0 && !searchIdxs.includes(String(r.search_index ?? ''))) return false;
-          if (noDupeCat && lastCategory && String(r.category) === lastCategory) return false;
           const candKws = extractKeywords(String(r.title ?? ''));
           if (recentKwSets.some(kws => [...candKws].filter(w => kws.has(w)).length >= 2)) return false;
           return true;
         });
         if (skippedEnvTag) console.log(`[autopost] pool ${userId}: ${skippedEnvTag} offerte escluse (link con tag di sistema non previsto per il profilo)`);
+        // "Evita categoria ripetuta" è una PREFERENZA (revisione 2, decisione 3): categoria diversa se esiste un'alternativa valida
+        // nello stesso pool già letto; altrimenti si pubblica comunque la stessa categoria (nessuna pubblicazione saltata, nessuna
+        // richiesta in più, nessun ciclo).
+        if (noDupeCat && lastCategory) {
+          const diverse = candidates.filter((r: any) => String(r.category) !== lastCategory);
+          if (diverse.length) candidates = diverse;
+          else if (candidates.length) console.log(`[autopost] pool ${userId}: nessuna alternativa di categoria diversa da "${lastCategory}": pubblico comunque (preferenza, non divieto)`);
+        }
 
         // Ordina per score o per sconto
         if (sortMode === 'score') {
