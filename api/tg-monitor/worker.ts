@@ -867,9 +867,15 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
       console.warn(`[tg-monitor] ${profileId} — ${persiTemporanei} prodotti non recuperabili (errori temporanei): messaggio non pubblicato (MONITOR_MULTI_INCOMPLETO=rinuncia)`);
       return;
     }
-    // comportamento di produzione conservato: si pubblica con i prodotti recuperati (decisione funzionale in sospeso)
-    console.warn(`[tg-monitor] ${profileId} — ${persiTemporanei} prodotti non recuperati dopo i nuovi tentativi: pubblicazione con ${rawProducts.length} prodotti (comportamento attuale)`);
+    // DECISIONE (revisione 2): si pubblicano i prodotti recuperati — ≥2 multiprodotto, 1 offerta singola, 0 nulla (sopra)
+    console.warn(`[tg-monitor] ${profileId} — ${persiTemporanei} prodotti non recuperati dopo i nuovi tentativi: pubblicazione con ${rawProducts.length} prodotti (${rawProducts.length > 1 ? 'multiprodotto' : 'offerta singola'})`);
   }
+  // motivo di esclusione per ogni link non pubblicato (nessun dato riservato: solo posizione, dominio e tipo di errore)
+  rawProductsRaw.forEach((p: any, i: number) => {
+    if (p && !p._rateLimited) return;
+    let dominio = ''; try { dominio = new URL(urls[i]).hostname; } catch { dominio = 'link non valido'; }
+    console.warn(`[tg-monitor] ${profileId} — escluso link ${i + 1}/${urls.length} (${dominio}): ${p?._rateLimited ? 'errore temporaneo dopo i nuovi tentativi' : 'prodotto non recuperabile (errore definitivo o non riconosciuto)'}`);
+  });
 
   // Deduplica per productId/ASIN: due URL diversi (es. amzlink.to + amazon.it/dp/ con ref= differente)
   // possono risolvere allo stesso prodotto e causare post duplicati
@@ -960,10 +966,12 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
     // in fondo al post valido per tutti). Se le sezioni hanno coupon specifici, un prodotto
     // senza coupon nella sua sezione resta senza (prima ereditava quello di un altro prodotto).
     const anySectionCoupon = textCouponsPerUrl.some(Boolean);
-    const urlTextCoupon = isMulti
+    // REVISIONE 2: anche un'offerta singola nata da un messaggio con più link (gli altri prodotti esclusi) usa la SUA sezione
+    // di testo, mai il coupon di un prodotto escluso; per i singoli resta la priorità del coupon della pagina/API.
+    const urlTextCoupon = (isMulti || hadMultipleUrls)
       ? (textCouponsPerUrl[(product as any)._urlIdx ?? 0] || (anySectionCoupon ? '' : textCoupon))
       : textCoupon;
-    const finalCoupon   = isMulti ? (urlTextCoupon || product.coupon) : (product.coupon || textCoupon);
+    const finalCoupon   = isMulti ? (urlTextCoupon || product.coupon) : (product.coupon || urlTextCoupon);
     // couponBox può essere true anche senza product.coupon (coupon rilevato ma senza importo numerico)
     const section = (isMulti || hadMultipleUrls) ? sectionsPerUrl[(product as any)._urlIdx ?? 0] : undefined;
     // Multi: box coupon solo se la sezione del prodotto lo dice ("✂️ Spunta il box coupon") e
