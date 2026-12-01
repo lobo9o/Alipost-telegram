@@ -78,7 +78,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
   if (postsForDb.length === 1 && firstPost?.platform !== 'aliexpress' && firstPost?.productId && !immediate && !hasCouponPrice && !hasPriceZero) {
     const [cfgRow] = await sql`SELECT data FROM settings WHERE user_id = ${userId}`.catch(() => [null]);
     const cfg = typeof cfgRow?.data === 'string' ? JSON.parse(cfgRow.data) : (cfgRow?.data ?? {});
-    const { creds: amazonCreds } = await resolveAmazonCreds(userId, cfg).catch(() => ({ creds: undefined as any }));
+    const { creds: amazonCreds } = await resolveAmazonCreds(userId, cfg).catch(() => ({ creds: null as any }));   // errore → nessuna richiesta (mai altre credenziali)
     const priceCheck = await conPriorita('manuale', () => checkPostPrice(firstPost, cfg, amazonCreds)).catch(() => ({ valid: true as const }));
     if (!priceCheck.valid) {
       res.status(422).json({ error: `Offerta scaduta: ${priceCheck.reason}` });

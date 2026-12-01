@@ -4,7 +4,9 @@
 //  - ogni utente è identificato dal suo ID Telegram; il profilo MASTER è la riga `settings`
 //    con user_id senza ':' (es. "54225500", o "54225500_dev" per l'istanza dev);
 //  - i canali secondari sono profili "ID:canale" e EREDITANO le credenziali del master;
-//  - solo se il master non ha credenziali si usano quelle predefinite del .env;
+//  - DECISIONE DEFINITIVA (01/12/2026): NESSUN ripiego sulle credenziali generali del bot (.env). Ogni utente usa SOLO le
+//    proprie credenziali; senza credenziali personali complete (ID, Secret, Partner Tag) nessuna richiesta Amazon per suo conto;
+//    credenziali errate, scadute o oltre quota non vengono MAI sostituite con quelle di un altro utente o del bot;
 //  - il Partner Tag affiliato dei link resta una configurazione separata per profilo.
 //
 // Garanzie:
@@ -18,7 +20,7 @@
 
 import sql from './db.js';
 
-export type AmazonCredSource = 'master' | 'env';
+export type AmazonCredSource = 'master';
 
 export interface AmazonCreds {
   credentialId: string;
@@ -60,36 +62,22 @@ export function resolveAmazonCredsFrom(
   const m = (master?.amazon ?? {}) as Record<string, any>;
   const masterUserId = masterIdOf(profileId);
 
+  void env;   // le variabili AMAZON_* generali non vengono più lette (decisione 01/12)
   const mId = s(m.credentialId);
   const mSecret = s(m.credentialSecret);
-  if (mId && mSecret) {
+  const mTag = s(m.affiliateTag);
+  if (mId && mSecret && mTag) {
     return {
       credentialId: mId,
       credentialSecret: mSecret,
-      version: s(m.version) || s(env.AMAZON_VERSION) || '2.2',
-      marketplaceCode: (s(m.marketplace) || s(env.AMAZON_MARKETPLACE) || 'IT').toUpperCase(),
-      apiPartnerTag: s(m.affiliateTag),
+      version: s(m.version) || '2.2',
+      marketplaceCode: (s(m.marketplace) || 'IT').toUpperCase(),
+      apiPartnerTag: mTag,
       source: 'master',
       masterUserId,
     };
   }
-
-  const eId = s(env.AMAZON_CREDENTIAL_ID);
-  const eSecret = s(env.AMAZON_CREDENTIAL_SECRET);
-  if (eId && eSecret) {
-    return {
-      credentialId: eId,
-      credentialSecret: eSecret,
-      version: s(env.AMAZON_VERSION) || '2.2',
-      // marketplace è un'impostazione condivisa del master: se l'ha scelta la si rispetta
-      // anche con le credenziali .env (come fanno oggi _priceCheck, amazon-deals e deals-cache).
-      marketplaceCode: (s(m.marketplace) || s(env.AMAZON_MARKETPLACE) || 'IT').toUpperCase(),
-      apiPartnerTag: s(env.AMAZON_AFFILIATE_TAG),
-      source: 'env',
-      masterUserId,
-    };
-  }
-  return null;
+  return null;   // credenziali personali assenti o incomplete: nessuna richiesta Amazon per questo utente
 }
 
 /**
@@ -103,8 +91,8 @@ export function searchLinkTag(profileId: string, profileCfg: Cfg, masterCfg: Cfg
   if (own) return own;
   const master = isMasterProfile(profileId) ? profileCfg : masterCfg;
   const mTag = s(master?.amazon?.affiliateTag);
-  if (mTag) return mTag;
-  return creds?.source === 'env' ? s(env.AMAZON_AFFILIATE_TAG) : '';
+  void creds; void env;
+  return mTag;   // mai il tag generale del bot
 }
 
 /** Tag affiliato contenuto in un link Amazon ('' se assente o URL non valido). */
@@ -122,7 +110,7 @@ export function hasUnexpectedEnvTag(url: string, profileId: string, profileCfg: 
   if (!envTag || linkTagOf(url) !== envTag) return false;
   const master = isMasterProfile(profileId) ? profileCfg : masterCfg;
   const allowed = new Set([s(profileCfg?.amazon?.affiliateTag), s(master?.amazon?.affiliateTag)].filter(Boolean));
-  if (creds?.source === 'env') allowed.add(envTag);
+  void creds;   // il tag generale non è mai previsto per un profilo che non lo ha configurato come proprio
   return !allowed.has(envTag);
 }
 

@@ -137,7 +137,7 @@ export async function checkPostPrice(
   cfg: Record<string, any>,
   /**
    * Credenziali già risolte con lib/amazonCreds (master → .env).
-   * undefined = comportamento storico (credenziali lette da cfg, poi .env).
+   * undefined = solo le credenziali personali presenti in cfg (mai il .env del bot).
    * null = nessuna credenziale disponibile → controllo non eseguibile ({ valid: true }).
    */
   amazonCreds?: AmazonCreds | null,
@@ -158,12 +158,12 @@ export async function checkPostPrice(
         if (!amazonCreds) return { valid: true };
         ({ credentialId, credentialSecret, apiPartnerTag: apiTag, version, marketplaceCode } = amazonCreds);
       } else {
-        const userHasCreds = !!(cfg.amazon?.credentialId && cfg.amazon?.credentialSecret);
-        credentialId     = cfg.amazon?.credentialId     || process.env.AMAZON_CREDENTIAL_ID     || '';
-        credentialSecret = cfg.amazon?.credentialSecret || process.env.AMAZON_CREDENTIAL_SECRET || '';
-        apiTag           = userHasCreds ? (cfg.amazon?.affiliateTag || '') : (process.env.AMAZON_AFFILIATE_TAG || '');
-        version          = cfg.amazon?.version          || process.env.AMAZON_VERSION            || '2.2';
-        marketplaceCode  = (cfg.amazon?.marketplace     || process.env.AMAZON_MARKETPLACE        || 'IT').toUpperCase();
+        // senza credenziali risolte: solo quelle personali della configurazione passata, MAI il .env del bot (decisione 01/12)
+        credentialId     = cfg.amazon?.credentialId     || '';
+        credentialSecret = cfg.amazon?.credentialSecret || '';
+        apiTag           = cfg.amazon?.affiliateTag     || '';
+        version          = cfg.amazon?.version          || '2.2';
+        marketplaceCode  = (cfg.amazon?.marketplace     || 'IT').toUpperCase();
       }
 
       if (!credentialId || !credentialSecret || !apiTag) return { valid: true };

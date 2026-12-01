@@ -5,6 +5,8 @@ import { internalHeaders } from '../../lib/internalAuth.js';
 import { TelegramClient, Api } from 'telegram';
 import { StringSession } from 'telegram/sessions/index.js';
 import { NewMessage } from 'telegram/events/index.js';
+import { resolveAmazonCredsFrom } from '../../lib/amazonCreds.js';
+const avvisiCredenziali = new Map<string, number>();
 
 const PRODUCT_URL_RE = /https?:\/\/(?:[a-z0-9-]+\.)*(?:amazon\.[a-z.]+|amzn\.to|amzn\.eu|amzlink\.to|aliexpress\.com|s\.click\.aliexpress\.com|a\.aliexpress\.com)[^\s<>"')]+/gi;
 
@@ -894,10 +896,24 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
   // Chiamate interne per conto del profilo: token del processo, mai CRON_SECRET o indirizzo locale
   const headers = internalHeaders(profileId, true);
 
+  // DECISIONE 01/12: senza credenziali Amazon PERSONALI (del profilo principale) le elaborazioni Amazon sono sospese: nessuna
+  // richiesta, nessuna bozza; le fonti restano configurate; AliExpress invariato. Un solo avviso nel log all'ora per profilo.
+  const credAmazon = resolveAmazonCredsFrom(profileId, cfg, baseCfg);
+  const eAmazon = (u: string) => /amazon\.|amzn\.to|amzn\.eu|amzlink\.to/i.test(u);
+  if (!credAmazon && urls.some(eAmazon)) {
+    const ora = Date.now();
+    if ((avvisiCredenziali.get(userId) ?? 0) < ora - 3_600_000) {
+      avvisiCredenziali.set(userId, ora);
+      console.warn(`[tg-monitor] ${profileId} — credenziali Amazon personali non configurate: link Amazon NON elaborati (fonti conservate; avviso ripetuto al massimo ogni ora)`);
+    }
+    if (urls.every(eAmazon)) return;
+  }
+
   const { getLayoutAndKeyboard, templateId } = await getUserLayouts(profileId);
   console.log(`[tg-monitor] ${profileId} — templateId=${templateId || '(nessuno)'}`);
   // Processa tutti i link in parallelo — mantiene _urlIdx per abbinare coupon per sezione
   const rawProductsRaw: any[] = await Promise.all(urls.map(async (u, urlIdx) => {
+    if (!credAmazon && eAmazon(u)) return null;   // link Amazon senza credenziali personali: nessuna richiesta
     const p = await fetchProduct(profileId, u, headers);
     return p ? { ...p, _urlIdx: urlIdx } : null;
   }));

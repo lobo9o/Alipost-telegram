@@ -1,4 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { resolveAmazonCreds } from '../lib/amazonCreds.js';
 import { withErrorHandler, allowMethods, requireUserId } from './_utils.js';
 import sql from '../lib/db.js';
 import { upstreamDetail, redactSecrets } from '../lib/redact.js';
@@ -714,33 +715,21 @@ async function gestisciProdotto(req: VercelRequest, res: VercelResponse) {
     const resolvedAsin = (asin ?? extractAsin(resolvedUrl) ?? extractAsin(url) ?? '').toUpperCase();
     if (!resolvedAsin) { res.status(400).json({ error: 'Impossibile estrarre ASIN dal link' }); return; }
 
-    const userHasCreds = !!(cfg.amazon?.credentialId && cfg.amazon?.credentialSecret);
-    const credentialId     = cfg.amazon?.credentialId     || process.env.AMAZON_CREDENTIAL_ID     || '';
-    const credentialSecret = cfg.amazon?.credentialSecret || process.env.AMAZON_CREDENTIAL_SECRET || '';
-
-    // apiTag: deve corrispondere all'account delle credenziali usate
-    const apiTag = userHasCreds
-      ? (cfg.amazon?.affiliateTag || '')
-      : (process.env.AMAZON_AFFILIATE_TAG || '');
-
-    // affiliateTag: deve essere sempre il tag dell'utente — mai fallback a env (evita tag altrui)
+    // DECISIONE 01/12: SOLO le credenziali personali dell'utente (master; i canali secondari le ereditano), mai il .env del bot
+    const { creds } = await resolveAmazonCreds(userId, cfg);
+    const credentialId     = creds?.credentialId ?? '';
+    const credentialSecret = creds?.credentialSecret ?? '';
+    const apiTag           = creds?.apiPartnerTag ?? '';   // partnerTag dell'account delle credenziali
+    // affiliateTag dei link: tag del canale, altrimenti del master (già unito sopra) — mai il tag di sistema
     const affiliateTag = cfg.amazon?.affiliateTag || '';
-
-    const version = userHasCreds
-      ? (cfg.amazon?.version      || process.env.AMAZON_VERSION      || '2.2')
-      : (process.env.AMAZON_VERSION                                  || '2.2');
-    const marketplaceCode = userHasCreds
-      ? ((cfg.amazon?.marketplace || process.env.AMAZON_MARKETPLACE  || 'IT').toUpperCase())
-      : ((process.env.AMAZON_MARKETPLACE                             || 'IT').toUpperCase());
+    const version = creds?.version ?? '2.2';
+    const marketplaceCode = creds?.marketplaceCode ?? 'IT';
     const marketplaceDomain = MARKETPLACE_DOMAINS[marketplaceCode] ?? 'www.amazon.it';
 
-    console.log('[product] creds:', userHasCreds ? 'user' : 'env', '| apiTag:', apiTag.slice(0, 20), '| affiliateTag:', affiliateTag.slice(0, 20));
+    console.log('[product] creds:', creds ? 'personali' : 'mancanti', '| apiTag:', apiTag.slice(0, 20), '| affiliateTag:', affiliateTag.slice(0, 20));
 
-    if (!credentialId || !credentialSecret || !apiTag) {
-      res.status(400).json({ error: userHasCreds
-        ? 'Credenziali Amazon non complete. Inserisci Credential ID, Credential Secret e Partner Tag in Impostazioni.'
-        : 'Credenziali Amazon di sistema non configurate. Contatta l\'amministratore.'
-      });
+    if (!creds) {
+      res.status(412).json({ error: 'Credenziali Amazon personali non configurate (Credential ID, Credential Secret e Partner Tag del profilo principale in Impostazioni → Amazon): nessuna richiesta Amazon viene effettuata.', codice: 'credenziali-amazon-mancanti' });
       return;
     }
 
