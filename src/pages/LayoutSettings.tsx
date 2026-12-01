@@ -2317,6 +2317,13 @@ export function SettingsPage({ nav }: { nav: (p: NavPage) => void }) {
               {s.amazon.affiliateTag && <div style={{ fontSize: 11, color: '#4ade80', marginTop: 3 }}>✓ {s.amazon.affiliateTag}</div>}
             </div>
 
+            {!(s.amazon.credentialId && s.amazon.credentialSecret && (isSecondaryProfile || s.amazon.affiliateTag)) && (
+              <div style={{ background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.35)', borderRadius: 8, padding: '8px 12px', marginBottom: 10, fontSize: 12, color: '#ef4444', lineHeight: 1.4 }}>
+                ⚠️ {isSecondaryProfile ? 'Il profilo principale non ha credenziali Amazon personali complete.' : 'Credenziali Amazon personali non configurate o incomplete (Credential ID, Credential Secret e Partner Tag).'}
+                {' '}Le credenziali del bot non sono più condivise: senza le tue, ricerche, Monitor, AutoPost e controlli prezzi Amazon sono sospesi. AliExpress, Pubblicati e terminazione manuale restano disponibili. Le tue impostazioni non vengono modificate.
+              </div>
+            )}
+
             {isSecondaryProfile && (
               <div style={{ background: 'rgba(99,102,241,0.1)', border: '1px solid rgba(99,102,241,0.3)', borderRadius: 8, padding: '8px 12px', marginBottom: 10, fontSize: 12, color: '#a5b4fc' }}>
                 🔗 Marketplace, versione API e credenziali ereditate dal profilo principale
@@ -2365,7 +2372,7 @@ export function SettingsPage({ nav }: { nav: (p: NavPage) => void }) {
                       placeholder="amzn1.application-oa2-client...." />
                     {s.amazon.credentialId
                       ? <div style={{ fontSize: 11, color: '#4ade80', marginTop: 3 }}>✓ Personale ({s.amazon.credentialId.length} car.)</div>
-                      : <div style={{ fontSize: 11, color: 'var(--t3)', marginTop: 3 }}>Vuoto → usa credenziali di sistema</div>}
+                      : <div style={{ fontSize: 11, color: 'var(--t3)', marginTop: 3 }}>Vuoto → nessuna richiesta Amazon (credenziali del bot non più condivise)</div>}
                   </>
               }
             </div>
@@ -2383,7 +2390,7 @@ export function SettingsPage({ nav }: { nav: (p: NavPage) => void }) {
                       placeholder="amzn1.oa2-cs.v1...." />
                     {s.amazon.credentialSecret
                       ? <div style={{ fontSize: 11, color: '#4ade80', marginTop: 3 }}>✓ Personale ({s.amazon.credentialSecret.length} car.)</div>
-                      : <div style={{ fontSize: 11, color: 'var(--t3)', marginTop: 3 }}>Vuoto → usa credenziali di sistema</div>}
+                      : <div style={{ fontSize: 11, color: 'var(--t3)', marginTop: 3 }}>Vuoto → nessuna richiesta Amazon (credenziali del bot non più condivise)</div>}
                   </>
               }
             </div>

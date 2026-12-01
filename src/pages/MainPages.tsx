@@ -1166,9 +1166,9 @@ export function SearchPage({ nav }: { nav: (p: NavPage) => void }) {
             </button>
           </div>
 
-          {!settings.amazon?.credentialId && (
+          {!(settings.amazon?.credentialId && settings.amazon?.credentialSecret) && (
             <div style={{ margin: '0 16px 6px', padding: '6px 12px', background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.3)', borderRadius: 8, fontSize: 12, color: '#ef4444' }}>
-              ⚠️ Credenziali Amazon non configurate.{' '}
+              ⚠️ Credenziali Amazon personali non configurate: ricerche, Monitor, AutoPost e controlli prezzi Amazon sono sospesi (le credenziali del bot non sono più condivise).{' '}
               <button className="btn bgh" style={{ fontSize: 11, padding: '2px 8px' }} onClick={() => nav('settings')}>Impostazioni →</button>
             </div>
           )}
