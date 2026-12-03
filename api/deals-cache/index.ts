@@ -40,6 +40,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
              found_at AS "foundAt"
       FROM deals_cache
       WHERE user_id = ${userId} AND platform = ${platform}
+        AND COALESCE(discount_percent, 0) >= 0   -- prodotti esclusi dopo una scadenza confermata (sconto -1): non più in offerta
         AND (${minDiscount} = 0 OR discount_percent >= ${minDiscount})
         AND (${maxDiscount} = 0 OR discount_percent <= ${maxDiscount})
         AND (${minRating} = 0 OR rating >= ${minRating})
