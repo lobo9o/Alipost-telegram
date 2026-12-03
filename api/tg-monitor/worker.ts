@@ -6,6 +6,7 @@ import { TelegramClient, Api } from 'telegram';
 import { StringSession } from 'telegram/sessions/index.js';
 import { NewMessage } from 'telegram/events/index.js';
 import { resolveAmazonCredsFrom } from '../../lib/amazonCreds.js';
+import { minutiRoma, inFascia } from '../../lib/fasce.js';
 const avvisiCredenziali = new Map<string, number>();
 
 const PRODUCT_URL_RE = /https?:\/\/(?:[a-z0-9-]+\.)*(?:amazon\.[a-z.]+|amzn\.to|amzn\.eu|amzlink\.to|aliexpress\.com|s\.click\.aliexpress\.com|a\.aliexpress\.com)[^\s<>"')]+/gi;
@@ -151,11 +152,38 @@ const activeWatchdogs = new Map<string, ReturnType<typeof setInterval>>();
 // lasciare due client attivi per lo stesso account.
 const startGeneration = new Map<string, number>();
 
-// Fascia attiva: 06:00-01:00 ora italiana. Fuori da essa il poll rallenta.
+// Fascia fissa 06:00-01:00 ora italiana: usata SOLO per la riconnessione proattiva di sicurezza (invariata). Ora 0 corretta con lib/fasce
+// (prima il formato en-US dava "24", che per coincidenza produceva lo stesso risultato).
 function isActiveHours(): boolean {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Rome', hour: '2-digit', hour12: false }).formatToParts(new Date());
-  const h = parseInt(parts.find(p => p.type === 'hour')?.value ?? '0', 10);
+  const h = Math.floor(minutiRoma() / 60);
   return h < 1 || h >= 6;
+}
+
+// Ritmo del polling di riserva PER ACCOUNT (un solo ciclo per account; la ricezione push resta sempre attiva):
+//  · 30 s se almeno una destinazione delle sue sorgenti è nella propria fascia di pubblicazione con AutoPost attivo,
+//    oppure se almeno una sorgente ha «Pubblica subito» con AutoPost attivo (pubblicazione 24/24);
+//  · 5 min negli altri casi. Impostazioni lette al massimo una volta al minuto; errore di lettura → fascia fissa precedente.
+const ritmoCache = new Map<string, { scade: number; ms: number }>();
+async function ritmoPolling(userId: string, sorgenti: Array<{ autoPublish: boolean; destChannel: string | null }>): Promise<number> {
+  const c = ritmoCache.get(userId);
+  if (c && c.scade > Date.now()) return c.ms;
+  let attivo = isActiveHours();
+  try {
+    const righe = await sql<{ user_id: string; data: unknown }[]>`SELECT user_id, data FROM settings WHERE user_id = ${userId} OR user_id LIKE ${userId + ':%'}`;
+    const cfgDi = new Map(righe.map(r => [String(r.user_id), (typeof r.data === 'string' ? JSON.parse(r.data) : r.data ?? {}) as Record<string, any>]));
+    const radice = cfgDi.get(userId) ?? {};
+    const ora = minutiRoma();
+    attivo = sorgenti.some(s => {
+      const cfg = cfgDi.get(s.destChannel ? `${userId}:${s.destChannel}` : userId) ?? radice;
+      const autopost = cfg.attivo ?? radice.attivo;
+      if (!autopost) return false;
+      return s.autoPublish || inFascia(ora, cfg.oraI ?? '08:00', cfg.oraF ?? '22:00');
+    });
+  } catch { /* database non raggiungibile: fascia fissa precedente */ }
+  const ms = attivo ? 30_000 : 5 * 60_000;
+  ritmoCache.set(userId, { scade: Date.now() + 60_000, ms });
+  if (ritmoCache.size > 100) ritmoCache.delete(ritmoCache.keys().next().value as string);
+  return ms;
 }
 
 // Dedup in-memory: chiave "productId:destChannel" → canali diversi possono pubblicare lo stesso prodotto.
@@ -615,7 +643,7 @@ async function startUser(userId: string) {
     }
   }, new NewMessage({}));
 
-  // Polling di fallback: intervallo dinamico (30s fascia attiva 06:00-01:00, 5min di notte).
+  // Polling di fallback: ritmo dinamico per account secondo le fasce dei profili di destinazione (ritmoPolling).
   const runPoll = async () => {
     if (activeClients.get(userId) !== client) return; // client sostituito: il suo polling si ferma
     for (const info of channelEntities) {
@@ -666,10 +694,11 @@ async function startUser(userId: string) {
       }
     }
     if (activeClients.get(userId) === client) {
-      activePolls.set(userId, setTimeout(runPoll, isActiveHours() ? 30_000 : 5 * 60_000));
+      const attesa = await ritmoPolling(userId, channelEntities);
+      if (activeClients.get(userId) === client) activePolls.set(userId, setTimeout(runPoll, attesa));   // un solo timer per account
     }
   };
-  activePolls.set(userId, setTimeout(runPoll, isActiveHours() ? 30_000 : 5 * 60_000));
+  activePolls.set(userId, setTimeout(runPoll, 30_000));   // primo giro dopo 30 s (come in fascia attiva), poi ritmo dinamico
 
   // Watchdog anti-zombie: ping TCP ogni 2 minuti + reconnect proattivo ogni 3h in fascia attiva.
   // Il ping rileva connessioni TCP morte (zombie dove client.connected resta true).
@@ -1194,3 +1223,5 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
 
 /** Solo per i test: elaborazione di un messaggio come la farebbe il Monitor. */
 export const _processMessage = processMessage;
+export const _ritmoPolling = ritmoPolling;
+export function _azzeraRitmo() { ritmoCache.clear(); }

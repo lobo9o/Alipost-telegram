@@ -1,4 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { minutiRoma, inFascia } from '../../lib/fasce.js';
 import { conCanaleConfigurato, filtroPostConfigurati, statoProfilo, iniziaInvio, lavoroAncoraValido, firmaGenerazione } from '../../lib/canaliConfigurati.js';
 import * as Sospesi from '../../lib/monitorSospesi.js';
 import sql from '../../lib/db.js';
@@ -1096,15 +1097,8 @@ function timeToMin(t: string): number {
   return (h || 0) * 60 + (m || 0);
 }
 
-// Ora corrente in minuti (fuso Europe/Rome)
-function nowMinutesRome(): number {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    hour: 'numeric', minute: 'numeric', hour12: false, timeZone: 'Europe/Rome',
-  }).formatToParts(new Date());
-  const h = parseInt(parts.find(p => p.type === 'hour')?.value ?? '0', 10);
-  const m = parseInt(parts.find(p => p.type === 'minute')?.value ?? '0', 10);
-  return h * 60 + m;
-}
+// Ora corrente in minuti (fuso Europe/Rome): lib/fasce (ora 0 corretta fra le 00:00 e le 00:59)
+function nowMinutesRome(): number { return minutiRoma(); }
 
 let migrationDone = false;
 
@@ -1299,7 +1293,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
     if (!hasImmediate) {
       // Controlla finestra oraria (fuso Europe/Rome)
       const currentMin = nowMinutesRome();
-      if (currentMin < timeToMin(oraI) || currentMin >= timeToMin(oraF)) {
+      if (!inFascia(currentMin, oraI, oraF)) {   // anche fasce oltre la mezzanotte (es. 08:00–02:00); inizio = fine: mai, come prima
         skipped.push(`${userId}: fuori finestra ${oraI}-${oraF}`); continue;
       }
 
@@ -1341,7 +1335,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
         : sql``;
 
       const [candidate] = await sql`
-        SELECT id, posts, silenzioso, dest_channel, caption_prefix, COALESCE(immediate, false) AS immediate FROM autopost_queue
+        SELECT id, posts, silenzioso, dest_channel, caption_prefix, COALESCE(immediate, false) AS immediate, COALESCE(auto, false) AS auto FROM autopost_queue
         WHERE user_id = ${userId} AND status = 'draft' ${excludeClause}
         ORDER BY COALESCE(immediate, false) DESC, created_at ASC LIMIT 1
       `;
@@ -1394,6 +1388,17 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
         if (!priceCheck.valid) {
           console.log(`[autopost] prezzo scaduto userId=${userId} postId=${candidatePost.id}: ${priceCheck.reason}`);
           await sql`DELETE FROM autopost_queue WHERE id = ${candidate.id}`.catch(() => {});
+          // Pool offerte (bozza automatica): scadenza CONFERMATA (prezzo reale letto o indisponibilità verificata; errori API, 429 e
+          // timeout restituiscono valid=true e non arrivano qui) → la riga del pool di QUESTO profilo viene aggiornata con il prezzo
+          // reale e segnata come esclusa (sconto -1) fino a un nuovo aggiornamento della cache che la ritrovi in offerta.
+          // Nessun effetto sui post già pubblicati (published_posts) né su altri profili.
+          if (candidate.auto && candidatePost.productId && !(priceCheck as any).nonVerificato
+              && (Number(priceCheck.currentPrice) > 0 || /non più disponibile/i.test(String(priceCheck.reason ?? '')))) {
+            const escl = await sql`UPDATE deals_cache SET discount_percent = -1
+                ${Number(priceCheck.currentPrice) > 0 ? sql`, discounted_price = ${Number(priceCheck.currentPrice)}` : sql``}
+              WHERE user_id = ${userId} AND platform = 'amazon' AND product_id = ${String(candidatePost.productId)}`.catch(() => [] as any);
+            if ((escl as any).count) console.log(`[autopost] pool offerte ${userId}: ${candidatePost.productId} escluso fino al prossimo aggiornamento della cache (scadenza confermata)`);
+          }
           skipped.push(`${userId}: offerta scaduta — ${String(candidatePost.title ?? '').slice(0, 40)} (${priceCheck.reason})`);
           triedIds.push(candidate.id as string);
           continue;
@@ -1582,6 +1587,7 @@ export default withErrorHandler(async (req: VercelRequest, res: VercelResponse) 
         let skippedEnvTag = 0;
         let candidates = cacheRows.filter((r: any) => {
           if (recentAmzIds.has(String(r.product_id))) return false;
+          if (Number(r.discount_percent) < 0) return false;   // escluso dopo una scadenza confermata (vedi verifica prima della pubblicazione)
           // Mai pubblicare dal pool un link con il tag di sistema (.env) se per questo profilo
           // non è previsto (né suo, né del master, né credenziali .env).
           if (hasUnexpectedEnvTag(String(r.affiliate_url || r.url || ''), userId, cfg, rowMasterCfg, rowAmazonCreds)) { skippedEnvTag++; return false; }
