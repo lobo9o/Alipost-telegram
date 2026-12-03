@@ -171,12 +171,13 @@ async function ritmoPolling(userId: string, sorgenti: Array<{ autoPublish: boole
   try {
     const righe = await sql<{ user_id: string; data: unknown }[]>`SELECT user_id, data FROM settings WHERE user_id = ${userId} OR user_id LIKE ${userId + ':%'}`;
     const cfgDi = new Map(righe.map(r => [String(r.user_id), (typeof r.data === 'string' ? JSON.parse(r.data) : r.data ?? {}) as Record<string, any>]));
-    const radice = cfgDi.get(userId) ?? {};
+    // Stesse regole del ciclo di pubblicazione: conta solo un profilo con la propria riga di impostazioni, il PROPRIO «attivo» e la
+    // PROPRIA fascia (predefinita 08:00–22:00), nessuna eredità dal principale; utente bloccato dall'Admin → nessuna pubblicazione.
+    const bloccato = !!cfgDi.get(userId)?.blocked;
     const ora = minutiRoma();
-    attivo = sorgenti.some(s => {
-      const cfg = cfgDi.get(s.destChannel ? `${userId}:${s.destChannel}` : userId) ?? radice;
-      const autopost = cfg.attivo ?? radice.attivo;
-      if (!autopost) return false;
+    attivo = !bloccato && sorgenti.some(s => {
+      const cfg = cfgDi.get(s.destChannel ? `${userId}:${s.destChannel}` : userId);
+      if (!cfg?.attivo) return false;
       return s.autoPublish || inFascia(ora, cfg.oraI ?? '08:00', cfg.oraF ?? '22:00');
     });
   } catch { /* database non raggiungibile: fascia fissa precedente */ }
