@@ -152,6 +152,86 @@ const activeWatchdogs = new Map<string, ReturnType<typeof setInterval>>();
 // lasciare due client attivi per lo stesso account.
 const startGeneration = new Map<string, number>();
 
+// ── Avvio, chiusura e riconnessione dei client con tempi massimi (04/12, dopo il blocco del Monitor di 447338714) ──
+// Ogni attesa verso Telegram o verso il database durante avvio, chiusura, polling e watchdog ha un tempo massimo: un'operazione
+// che non termina non può più fermare il Monitor di un account. Un client scaduto viene SIGILLATO (niente riconnessione
+// automatica, niente nuovi tentativi di connessione) e la sua generazione superata: non può più diventare attivo.
+// Valori (sovrascrivibili solo per i test con le variabili MONITOR_T_*):
+//  · connessione 90 s: GramJS prova la connessione fino a 10 volte con 2 s di pausa e poi attende la configurazione iniziale;
+//    una connessione sana termina in 1–3 s, 90 s lasciano margine a 1–2 tentativi lenti;
+//  · elenco chat 60 s (fino a 100 dialoghi, possibile attesa di flood ≤ 60 s già accettata dal client);
+//  · singola richiesta 30 s (risoluzione di un canale, lettura messaggi, ping, query del database: di norma < 2 s);
+//  · chiusura 30 s; avvio completo 10 min (rete di sicurezza: 8 canali × 3 tentativi con le pause esistenti).
+const msDa = (nome: string, pred: number) => { const v = Number(process.env[nome]); return Number.isFinite(v) && v > 0 ? v : pred; };
+const T_CONNESSIONE = msDa('MONITOR_T_CONNESSIONE', 90_000);
+const T_DIALOGHI = msDa('MONITOR_T_DIALOGHI', 60_000);
+const T_RICHIESTA = msDa('MONITOR_T_RICHIESTA', 30_000);
+const T_CHIUSURA = msDa('MONITOR_T_CHIUSURA', 30_000);
+const T_AVVIO = msDa('MONITOR_T_AVVIO', 10 * 60_000);
+// Nuovi tentativi dopo un avvio non riuscito: 1, 2, 5, 10 min, poi ogni 15 min (al massimo 4 all'ora a regime, mai in parallelo).
+const RIPROVE_AVVIO = (process.env.MONITOR_RIPROVE_AVVIO ?? '60000,120000,300000,600000,900000').split(',').map(Number).filter(n => n > 0);
+const PAGINE_ARRETRATI = 10;   // recupero arretrati: fino a 10 pagine da 50 messaggi per canale e per giro di polling
+
+class Scaduto extends Error { constructor(cosa: string, msMax: number) { super(`${cosa}: nessuna risposta entro ${Math.round(msMax / 1000)} s`); this.name = 'Scaduto'; } }
+function entro<T>(p: PromiseLike<T>, msMax: number, cosa: string): Promise<T> {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  const pr = Promise.resolve(p); pr.catch(() => {});   // l'esito tardivo di un'operazione scaduta non genera rifiuti non gestiti
+  return Promise.race([pr, new Promise<never>((_, rej) => { t = setTimeout(() => rej(new Scaduto(cosa, msMax)), msMax); })]).finally(() => clearTimeout(t));
+}
+
+type FabbricaClient = (sessione: string, apiId: number, apiHash: string) => TelegramClient;
+const fabbricaReale: FabbricaClient = (sessione, apiId, apiHash) => new TelegramClient(new StringSession(sessione), apiId, apiHash, {
+  connectionRetries: 10,
+  retryDelay: 2000,
+  autoReconnect: true,
+  useWSS: false,
+  requestRetries: 5,
+  floodSleepThreshold: 60,
+});
+let fabbricaClient: FabbricaClient = fabbricaReale;
+
+// Client in fase di avvio (non ancora attivi): visibili alla chiusura e alla supervisione, così un avvio bloccato viene chiuso.
+const clientInAvvio = new Map<string, { client: TelegramClient; inizio: number }>();
+// Account che devono avere un client attivo (avvio riuscito almeno una volta) e nuovi tentativi programmati.
+const utentiGestiti = new Set<string>();
+const monitorNecessario = new Map<string, boolean>();
+const riprovaAvvio = new Map<string, { timer: ReturnType<typeof setTimeout>; n: number }>();
+// Una sola sequenza chiusura → avvio per account: niente avvii o riconnessioni sovrapposti per lo stesso account.
+const sequenze = new Map<string, Promise<void>>();
+function inSequenza(userId: string, fn: () => Promise<void>): Promise<void> {
+  const prec = sequenze.get(userId) ?? Promise.resolve();
+  const p: Promise<void> = prec.catch(() => {}).then(fn).catch(e => console.error(`[tg-monitor] errore reload ${userId}:`, e))
+    .finally(() => { if (sequenze.get(userId) === p) sequenze.delete(userId); });
+  sequenze.set(userId, p);
+  return p;
+}
+
+// Sigillo di un client chiuso o scaduto (GramJS 2.26.22): niente più riconnessioni automatiche né nuovi tentativi di connessione,
+// ciclo degli aggiornamenti fermo (_destroyed). Necessario perché un connect() ancora in corso può aprire un socket dopo destroy().
+function sigilla(client: any) {
+  try {
+    client._destroyed = true;
+    const snd = client._sender;
+    if (snd) { snd._autoReconnect = false; snd._retries = 0; snd._reconnectRetries = 0; snd.userDisconnected = true; }
+  } catch { /* client simulato o versione diversa: nessun effetto */ }
+}
+async function chiudiClient(userId: string, client: any): Promise<void> {
+  sigilla(client);
+  try {
+    // destroy() e non disconnect(): in GramJS 2.26 disconnect() lascia attivo il ciclo interno degli aggiornamenti
+    // (_updateLoop gira finché _destroyed è false). destroy() ferma il ciclo, chiude i mittenti e rimuove i gestori;
+    // non fa logout, quindi la sessione salvata resta valida.
+    if (typeof client.destroy === 'function') await entro(client.destroy(), T_CHIUSURA, 'chiusura del client');
+    else await entro(client.disconnect(), T_CHIUSURA, 'chiusura del client');
+  } catch (e: any) {
+    console.warn(`[tg-monitor] ${userId} — chiusura client non completata (${e?.message ?? e}): client sigillato, provo disconnect()`);
+    try { await entro(client.disconnect(), T_CHIUSURA, 'disconnessione'); } catch { /* ignora */ }
+  }
+  // Seconda chiusura ritardata: copre un tentativo di connessione già partito nell'istante della chiusura.
+  const t = setTimeout(() => { sigilla(client); try { const r = client._sender?.disconnect?.(); if (r?.catch) r.catch(() => {}); } catch { /* ignora */ } }, T_CHIUSURA);
+  (t as any).unref?.();
+}
+
 // Fascia fissa 06:00-01:00 ora italiana: usata SOLO per la riconnessione proattiva di sicurezza (invariata). Ora 0 corretta con lib/fasce
 // (prima il formato en-US dava "24", che per coincidenza produceva lo stesso risultato).
 function isActiveHours(): boolean {
@@ -283,14 +363,7 @@ export function initTgMonitor(port: number) {
   startAll().catch(e => console.error('[tg-monitor] errore avvio:', e));
 
   // Watchdog: ogni 5 minuti controlla se i client sono ancora connessi
-  setInterval(() => {
-    for (const [userId, client] of activeClients) {
-      if (!client.connected) {
-        console.log(`[tg-monitor] ${userId} — client disconnesso, riavvio...`);
-        reloadUser(userId);
-      }
-    }
-  }, 5 * 60 * 1000);
+  setInterval(supervisiona, 60 * 1000);
 
   // Price-check: ogni 30 minuti chiama publish che controlla le offerte scadute su tutti i post
   setInterval(async () => {
@@ -302,6 +375,40 @@ export function initTgMonitor(port: number) {
       console.warn('[tg-monitor] price-check errore:', e.message);
     }
   }, 30 * 60 * 1000);
+}
+
+// Supervisione ogni minuto (prima ogni 5 min e solo sui client attivi). Controlla lo STATO dei client, non il flusso dei messaggi:
+// l'assenza di messaggi dalle sorgenti non è un guasto.
+//  · client attivo disconnesso → riavvio (come prima);
+//  · avvio in corso oltre il tempo massimo → riavvio (rete di sicurezza: di norma lo chiude già avvia());
+//  · account da monitorare senza client attivo, senza avvio in corso e senza nuovo tentativo programmato → riavvio.
+let ultimoControlloDisconnessi = 0;
+function supervisiona() {
+  const ora = Date.now();
+  if (ora - ultimoControlloDisconnessi >= 5 * 60 * 1000) {
+    ultimoControlloDisconnessi = ora;
+    for (const [userId, client] of activeClients) {
+      if (!client.connected) {
+        console.log(`[tg-monitor] ${userId} — client disconnesso, riavvio...`);
+        reloadUser(userId);
+      }
+    }
+  }
+  for (const [userId, a] of clientInAvvio) {
+    if (ora - a.inizio > T_AVVIO + 60_000) {
+      console.warn(`[tg-monitor] ${userId} — avvio in corso da ${Math.round((ora - a.inizio) / 1000)} s: chiudo e riavvio`);
+      startGeneration.set(userId, (startGeneration.get(userId) ?? 0) + 1);
+      clientInAvvio.delete(userId);
+      chiudiClient(userId, a.client).catch(() => {});
+      reloadUser(userId);
+    }
+  }
+  for (const userId of utentiGestiti) {
+    if (monitorNecessario.get(userId) === false) continue;
+    if (activeClients.has(userId) || clientInAvvio.has(userId) || sequenze.has(userId) || riprovaAvvio.has(userId) || reloadDebounceTimers.has(userId)) continue;
+    console.warn(`[tg-monitor] ${userId} — nessun client attivo né avvio in corso: riavvio`);
+    reloadUser(userId);
+  }
 }
 
 // Debounce: più chiamate ravvicinate (es. swap di due canali) producono un solo reload
@@ -324,9 +431,7 @@ export function reloadUser(userId: string) {
   // Aspetta 300ms: se arrivano più PATCH ravvicinate (swap canali) parte un solo reload
   const t = setTimeout(() => {
     reloadDebounceTimers.delete(userId);
-    stopUser(userId).then(() =>
-      startUser(userId).catch(e => console.error(`[tg-monitor] errore reload ${userId}:`, e))
-    );
+    inSequenza(userId, async () => { await stopUser(userId); await avvia(userId); });
   }, 300);
   reloadDebounceTimers.set(userId, t);
 }
@@ -344,9 +449,8 @@ async function startAll() {
     isDevInstance ? s.user_id.endsWith('_dev') : !s.user_id.endsWith('_dev')
   );
   console.log(`[tg-monitor] istanza ${isDevInstance ? 'dev' : 'stable'} (porta ${serverPort}) — utenti: ${myUsers.map(s => s.user_id).join(', ') || 'nessuno'}`);
-  for (const { user_id } of myUsers) {
-    await startUser(user_id).catch(e => console.error(`[tg-monitor] errore start ${user_id}:`, e));
-  }
+  // Avvii in parallelo, ciascuno nella propria sequenza e con tempi massimi: un account bloccato non ritarda gli altri.
+  await Promise.all(myUsers.map(({ user_id }) => inSequenza(user_id, () => avvia(user_id))));
   await riprendiSospesi(myUsers.map(s => s.user_id)).catch(e => console.warn('[tg-monitor] ripresa lavori sospesi:', e?.message ?? e));
 }
 
@@ -360,34 +464,51 @@ async function stopUser(userId: string) {
   const watchdog = activeWatchdogs.get(userId);
   if (watchdog) { clearInterval(watchdog); activeWatchdogs.delete(userId); }
   const existing = activeClients.get(userId);
+  const inAvvio = clientInAvvio.get(userId);
+  if (inAvvio) clientInAvvio.delete(userId);
   if (existing) {
     activeClients.delete(userId);
-    // destroy() e non disconnect(): in GramJS 2.26 disconnect() lascia attivo il ciclo
-    // interno degli aggiornamenti (_updateLoop gira finché _destroyed è false), che prova
-    // un ping ogni ~39 s per sempre e tiene in memoria l'intero client. Con le
-    // riconnessioni proattive ogni 45 min si accumulavano ~75 client al giorno fino
-    // all'esaurimento della memoria. destroy() ferma il ciclo, chiude i mittenti e
-    // rimuove i gestori; non fa logout, quindi la sessione salvata resta valida.
-    try {
-      if (typeof (existing as any).destroy === 'function') await existing.destroy();
-      else await existing.disconnect();
-    } catch (e: any) {
-      console.warn(`[tg-monitor] ${userId} — chiusura client fallita (${e?.message ?? e}), provo disconnect()`);
-      try { await existing.disconnect(); } catch { /* ignora */ }
-    }
+    // destroy() (non disconnect()): con le riconnessioni proattive ogni 45 min un client non distrutto restava in memoria
+    // con il suo ciclo di aggiornamenti (~75 client al giorno). chiudiClient aggiunge il tempo massimo e il sigillo.
+    await chiudiClient(userId, existing);
+  }
+  if (inAvvio && inAvvio.client !== existing) await chiudiClient(userId, inAvvio.client);
+}
+
+// Avvio supervisionato: tempo massimo complessivo, chiusura del client in caso di blocco o errore e nuovi tentativi limitati.
+async function avvia(userId: string): Promise<void> {
+  const prec = riprovaAvvio.get(userId);
+  if (prec) clearTimeout(prec.timer);
+  try {
+    const esito = await entro(startUser(userId), T_AVVIO, 'avvio del client');
+    if (esito === 'attivo') { utentiGestiti.add(userId); monitorNecessario.set(userId, true); riprovaAvvio.delete(userId); }
+    else if (esito === 'non-necessario') { monitorNecessario.set(userId, false); riprovaAvvio.delete(userId); }
+    // 'superato': un'altra sequenza ha già preso il suo posto
+  } catch (e: any) {
+    // L'avvio scaduto o fallito non può più completarsi: generazione superata e client chiuso e sigillato.
+    startGeneration.set(userId, (startGeneration.get(userId) ?? 0) + 1);
+    const c = clientInAvvio.get(userId);
+    if (c) { clientInAvvio.delete(userId); await chiudiClient(userId, c.client); }
+    const n = prec?.n ?? 0;
+    const attesa = RIPROVE_AVVIO[Math.min(n, RIPROVE_AVVIO.length - 1)] ?? 900_000;
+    console.warn(`[tg-monitor] ${userId} — avvio non riuscito (${e?.message ?? e}): client chiuso, nuovo tentativo ${n + 1} tra ${Math.round(attesa / 1000)} s`);
+    utentiGestiti.add(userId); monitorNecessario.set(userId, true);
+    const timer = setTimeout(() => reloadUser(userId), attesa);
+    (timer as any).unref?.();
+    riprovaAvvio.set(userId, { timer, n: n + 1 });
   }
 }
 
-async function startUser(userId: string) {
-  const [session] = await sql<{ session_string: string }[]>`
+async function startUser(userId: string): Promise<'attivo' | 'non-necessario' | 'superato'> {
+  const [session] = await entro(sql<{ session_string: string }[]>`
     SELECT session_string FROM tg_sessions WHERE user_id = ${userId} AND status = 'active'
-  `;
-  if (!session) return;
+  `, T_RICHIESTA, 'lettura della sessione');
+  if (!session) return 'non-necessario';
   const myGeneration = (startGeneration.get(userId) ?? 0) + 1;
   startGeneration.set(userId, myGeneration);
   const superseded = () => startGeneration.get(userId) !== myGeneration;
 
-  const channelRows = await sql<{ channel: string; auto_publish: boolean; dest_channel: string | null; force_errore: boolean; platform_filter: string }[]>`
+  const channelRows = await entro(sql<{ channel: string; auto_publish: boolean; dest_channel: string | null; force_errore: boolean; platform_filter: string }[]>`
     SELECT mc.channel, COALESCE(mc.auto_publish, false) AS auto_publish,
       CASE
         WHEN mc.user_id = ${userId} THEN mc.dest_channel
@@ -398,40 +519,38 @@ async function startUser(userId: string) {
     FROM tg_monitor_channels mc
     WHERE (mc.user_id = ${userId} OR mc.user_id LIKE ${userId + ':%'})
       AND mc.active = true
-  `;
-  if (!channelRows.length) return;
+  `, T_RICHIESTA, 'lettura dei canali');
+  if (!channelRows.length) return 'non-necessario';
 
   const apiId = parseInt(process.env.TG_API_ID || '0', 10);
   const apiHash = process.env.TG_API_HASH || '';
   if (!apiId || !apiHash) {
     console.warn('[tg-monitor] TG_API_ID/TG_API_HASH non configurati');
-    return;
+    return 'non-necessario';
   }
+  if (superseded()) return 'superato';
 
-  const client = new TelegramClient(
-    new StringSession(session.session_string),
-    apiId, apiHash,
-    {
-      connectionRetries: 10,
-      retryDelay: 2000,
-      autoReconnect: true,
-      useWSS: false,
-      requestRetries: 5,
-      floodSleepThreshold: 60,
-    }
-  );
+  const client = fabbricaClient(session.session_string, apiId, apiHash);
+  clientInAvvio.set(userId, { client, inizio: Date.now() });
+  const fineAvvio = () => { if (clientInAvvio.get(userId)?.client === client) clientInAvvio.delete(userId); };
+  const ritirati = async (quando: string) => {
+    console.log(`[tg-monitor] ${userId} — avvio superato ${quando}, chiudo questo client`);
+    fineAvvio();
+    if (activeClients.get(userId) === client) activeClients.delete(userId);
+    await chiudiClient(userId, client);
+    return 'superato' as const;
+  };
 
-  await client.connect();
+  await entro(client.connect(), T_CONNESSIONE, 'connessione a Telegram');
+  if (superseded()) return ritirati('durante la connessione');
   // Breve pausa per stabilizzare la connessione prima di chiamare getEntity
   await new Promise(r => setTimeout(r, 3000));
   // Carica i dialoghi per inizializzare il pts di ogni canale — senza questo
   // GramJS non riceve aggiornamenti dai canali non ancora "visti" dalla sessione
-  await client.getDialogs({ limit: 100 }).catch(() => {});
-  if (superseded()) {
-    console.log(`[tg-monitor] ${userId} — avvio superato da uno più recente, chiudo questo client`);
-    try { await client.destroy(); } catch { /* ignora */ }
-    return;
-  }
+  await entro(client.getDialogs({ limit: 100 }), T_DIALOGHI, 'elenco delle chat')
+    .catch((e: any) => { if (e instanceof Scaduto) console.warn(`[tg-monitor] ${userId} — ${e.message} (non bloccante)`); });
+  if (superseded()) return ritirati('da uno più recente');
+  fineAvvio();
   activeClients.set(userId, client);
 
   // Normalizza un ID canale Telegram nelle sue forme canoniche
@@ -475,22 +594,23 @@ async function startUser(userId: string) {
     for (let attempt = 1; attempt <= 3 && !resolved; attempt++) {
       try {
         if (attempt > 1) await new Promise(r => setTimeout(r, 4000 * attempt));
+        if (superseded()) break;
         const entityRef: any = isNumeric ? BigInt(channel) : channel;
-        const entity = await client.getEntity(entityRef) as any;
+        const entity = await entro(client.getEntity(entityRef), T_RICHIESTA, `risoluzione di "${channel}"`) as any;
         addChannelIds(entity.id);
         // Forza l'inizializzazione dello stato MTProto per questo canale specifico —
         // senza questo Telegram non invia aggiornamenti ai canali "non visti" dalla sessione
-        await client.invoke(new Api.messages.GetPeerDialogs({
+        await entro((async () => client.invoke(new Api.messages.GetPeerDialogs({
           peers: [new Api.InputDialogPeer({ peer: await client.getInputEntity(entity) })],
-        })).catch(() => {});
+        })))(), T_RICHIESTA, 'stato del canale').catch(() => {});
         // Registra entità per polling di fallback e inizializza lastMsgId
-        const initMsgs = await client.getMessages(entity, { limit: 1 }).catch(() => [] as any[]);
+        const initMsgs = await entro(client.getMessages(entity, { limit: 1 }), T_RICHIESTA, 'ultimo messaggio').catch(() => [] as any[]);
         const entityCore = (() => { const s = String(entity.id).replace(/^-/, ''); return s.startsWith('100') && s.length >= 12 ? s.slice(3) : s; })();
         const currentLastId = (initMsgs as any[])[0]?.id ?? 0;
         // Legge lastMsgId persistito nel DB per non perdere messaggi tra riavvii
-        const [storedState] = await sql<{ last_msg_id: number }[]>`
+        const [storedState] = await entro(sql<{ last_msg_id: number }[]>`
           SELECT last_msg_id FROM tg_monitor_state WHERE user_id = ${userId} AND channel = ${entityCore}
-        `.catch(() => [] as any[]);
+        `, T_RICHIESTA, 'posizione salvata').catch(() => [] as any[]);
         const initLastId = storedState?.last_msg_id
           ? Math.min(storedState.last_msg_id, currentLastId) // mai andare oltre l'attuale (sicurezza)
           : currentLastId;
@@ -510,16 +630,11 @@ async function startUser(userId: string) {
 
   console.log(`[tg-monitor] ${userId} — monitoredIds dopo risoluzione: [${[...monitoredIds].join(', ')}]`);
 
+  if (superseded()) return ritirati('durante la risoluzione dei canali');
+
   if (!monitoredIds.size) {
     console.warn(`[tg-monitor] ${userId} — nessun canale risolvibile, monitoring non avviato`);
-    return;
-  }
-
-  if (superseded()) {
-    console.log(`[tg-monitor] ${userId} — avvio superato durante la risoluzione dei canali, chiudo questo client`);
-    if (activeClients.get(userId) === client) activeClients.delete(userId);
-    try { await client.destroy(); } catch { /* ignora */ }
-    return;
+    return 'non-necessario';
   }
 
   // Ascolta TUTTI i messaggi, filtra manualmente per ID canale
@@ -545,12 +660,12 @@ async function startUser(userId: string) {
         for (let i = unresolvedChannels.length - 1; i >= 0; i--) {
           const ch = unresolvedChannels[i];
           try {
-            const entity = await client.getEntity(ch) as any;
+            const entity = await entro(client.getEntity(ch), T_RICHIESTA, `risoluzione di "${ch}"`) as any;
             addChannelIds(entity.id);
             // Popola channelEntities e coreDestsMap così auto_publish funziona correttamente
             const lazyCore = (() => { const s = String(entity.id).replace(/^-/, ''); return s.startsWith('100') && s.length >= 12 ? s.slice(3) : s; })();
             const lazyDests = channelDestsMap.get(ch) ?? [{ auto_publish: false, dest_channel: null, force_errore: false, platform_filter: 'all' }];
-            const lazyMsgs = await client.getMessages(entity, { limit: 1 }).catch(() => [] as any[]);
+            const lazyMsgs = await entro(client.getMessages(entity, { limit: 1 }), T_RICHIESTA, 'ultimo messaggio').catch(() => [] as any[]);
             const lazyLastId = (lazyMsgs as any[])[0]?.id ?? 0;
             for (const { auto_publish: ap, dest_channel: dc, force_errore: fe, platform_filter: pf } of lazyDests) {
               channelEntities.push({ entity, core: lazyCore, lastMsgId: lazyLastId, autoPublish: ap, destChannel: dc, forceErrore: fe ?? false, platformFilter: pf ?? 'all' });
@@ -647,9 +762,11 @@ async function startUser(userId: string) {
   // Polling di fallback: ritmo dinamico per account secondo le fasce dei profili di destinazione (ritmoPolling).
   const runPoll = async () => {
     if (activeClients.get(userId) !== client) return; // client sostituito: il suo polling si ferma
+    try {
     for (const info of channelEntities) {
+      if (activeClients.get(userId) !== client) return; // sostituito durante il giro: nessuna richiesta sul client chiuso
       try {
-        const msgs = await client.getMessages(info.entity, { limit: 50, minId: info.lastMsgId }) as any[];
+        const msgs = await leggiNuovi(client, info);
         if (!msgs.length) continue;
         console.log(`[tg-monitor] ${userId} — poll ${info.core}: ${msgs.length} nuovi messaggi`);
         for (const msg of [...msgs].reverse()) {
@@ -694,9 +811,12 @@ async function startUser(userId: string) {
         `.catch(() => {});
       }
     }
-    if (activeClients.get(userId) === client) {
-      const attesa = await ritmoPolling(userId, channelEntities);
-      if (activeClients.get(userId) === client) activePolls.set(userId, setTimeout(runPoll, attesa));   // un solo timer per account
+    } finally {
+      // Il giro successivo viene sempre programmato (anche dopo un errore imprevisto), solo per il client ancora attivo.
+      if (activeClients.get(userId) === client) {
+        const attesa = await entro(ritmoPolling(userId, channelEntities), T_RICHIESTA, 'ritmo del polling').catch(() => isActiveHours() ? 30_000 : 5 * 60_000);
+        if (activeClients.get(userId) === client) activePolls.set(userId, setTimeout(runPoll, attesa));   // un solo timer per account
+      }
     }
   };
   activePolls.set(userId, setTimeout(runPoll, 30_000));   // primo giro dopo 30 s (come in fascia attiva), poi ritmo dinamico
@@ -705,17 +825,20 @@ async function startUser(userId: string) {
   // Il ping rileva connessioni TCP morte (zombie dove client.connected resta true).
   // Il reconnect proattivo copre lo zombie MTProto (TCP ok ma Telegram smette di inviare update).
   let lastProactiveReconnect = Date.now();
+  let pingInCorso = false;
   const watchdogId = setInterval(async () => {
     if (activeClients.get(userId) !== client) { clearInterval(watchdogId); return; } // client sostituito: watchdog spento
+    if (pingInCorso) return;   // nessun ping sovrapposto
+    pingInCorso = true;
     try {
-      await client.invoke(new Api.Ping({ pingId: BigInt(Date.now()) }));
+      await entro(client.invoke(new Api.Ping({ pingId: BigInt(Date.now()) })), T_RICHIESTA, 'ping');
     } catch (e: any) {
       console.warn(`[tg-monitor] ${userId} — watchdog: ping fallito (${e.message}), riconnetto`);
       clearInterval(watchdogId);
       activeWatchdogs.delete(userId);
       reloadUser(userId);
       return;
-    }
+    } finally { pingInCorso = false; }
     if (isActiveHours() && Date.now() - lastProactiveReconnect >= 45 * 60_000) {
       console.log(`[tg-monitor] ${userId} — watchdog: reconnect proattivo anti-zombie (45min)`);
       clearInterval(watchdogId);
@@ -726,6 +849,24 @@ async function startUser(userId: string) {
   activeWatchdogs.set(userId, watchdogId);
 
   console.log(`[tg-monitor] ${userId} — in ascolto su ${monitoredIds.size / 2} canali (push + poll 30s/5min + watchdog 2min)`);
+  return 'attivo';
+}
+
+// Messaggi nuovi di un canale per il polling: dal più recente al più vecchio (come prima), con le pagine più vecchie quando
+// gli arretrati superano 50 (prima i messaggi oltre i 50 più recenti venivano saltati dopo un'interruzione).
+async function leggiNuovi(client: TelegramClient, info: { entity: any; lastMsgId: number; core: string }): Promise<any[]> {
+  const tutti: any[] = [];
+  let offsetId = 0;
+  for (let pagina = 0; pagina < PAGINE_ARRETRATI; pagina++) {
+    const msgs = await entro(client.getMessages(info.entity, { limit: 50, minId: info.lastMsgId, ...(offsetId ? { offsetId } : {}) }), T_RICHIESTA, 'lettura dei messaggi') as any[];
+    tutti.push(...msgs);
+    if (msgs.length < 50) return tutti;
+    const piuVecchio = Math.min(...msgs.map((m: any) => Number(m?.id) || Infinity));
+    if (!Number.isFinite(piuVecchio) || piuVecchio <= info.lastMsgId + 1) return tutti;
+    offsetId = piuVecchio;
+  }
+  console.warn(`[tg-monitor] arretrati del canale ${info.core} oltre ${PAGINE_ARRETRATI * 50} messaggi: recuperati i ${tutti.length} più recenti`);
+  return tutti;
 }
 
 // Recupera layout e template dal DB per l'utente
@@ -1225,4 +1366,11 @@ async function processMessage(userId: string, urls: string[], autoPublish = fals
 /** Solo per i test: elaborazione di un messaggio come la farebbe il Monitor. */
 export const _processMessage = processMessage;
 export const _ritmoPolling = ritmoPolling;
+/** Solo per i test: client Telegram simulato, stato interno, avvio dell'insieme degli account. */
+export function _impostaFabbricaClient(f: FabbricaClient | null) { fabbricaClient = f ?? fabbricaReale; }
+export function _statoMonitor() { return { attivi: [...activeClients.keys()], inAvvio: [...clientInAvvio.keys()], sequenze: [...sequenze.keys()], riprove: [...riprovaAvvio.entries()].map(([u, r]) => [u, r.n]), polling: [...activePolls.keys()], watchdog: [...activeWatchdogs.keys()], gestiti: [...utentiGestiti] }; }
+export const _startAll = startAll;
+export const _supervisiona = supervisiona;
+export const _stopUser = stopUser;
+export { reloadUser as _reloadUser, getActiveClient as _getActiveClient };
 export function _azzeraRitmo() { ritmoCache.clear(); }
